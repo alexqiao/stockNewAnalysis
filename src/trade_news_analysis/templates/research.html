@@ -12,6 +12,16 @@
   <time datetime="{{ item.scheduled_at or item.scheduled_date }}">{{ short_time(item.scheduled_at or item.scheduled_date) }}</time>
   <small>事件时区：{{ item.timezone }}</small><small>{{ precision_labels.get(item.time_precision, item.time_precision) }}</small>
 {%- endmacro %}
+{% macro records_browser(kind, title, total, security_id, as_of) -%}
+<details data-research-records="{{ kind }}" data-records-endpoint="/api/v1/research/securities/{{ security_id }}/records" data-records-security-id="{{ security_id }}" data-records-as-of="{{ as_of }}" class="research-records{% if kind == 'calendar_revisions' %} calendar-history{% endif %}">
+  <summary>{{ title }} · {{ total }} 条</summary>
+  <p class="muted">按保存顺序倒序，每次读取最多 20 条；范围固定为本次查看时已保存的资料。</p>
+  <p data-records-count class="muted">已读取 0 / {{ total }} 条</p>
+  <div data-records-list></div>
+  <p data-records-status role="status" aria-live="polite">展开后读取资料。</p>
+  <button type="button" class="secondary" data-records-more hidden>读取更多</button>
+</details>
+{%- endmacro %}
 {% block title %}研究与行动工作台{% endblock %}
 {% block content %}
 <div class="research-workbench">
@@ -24,16 +34,15 @@
 <form class="filters" method="get"><label>研究标的<select name="security_id">{% for item in securities %}<option value="{{ item.id }}" {% if item.id == selected %}selected{% endif %}>{{ item.name }} · {{ item.symbol }}</option>{% endfor %}</select></label><button class="secondary">查看</button>{% if selected %}<a href="/securities/{{ selected }}">回到买卖条件与行动项 →</a>{% endif %}</form>
 {% if research %}
 {% set data = research.data %}{% set market = research.market %}{% set risk = research.risk %}
+{% set record_counts = data.get('record_counts', {}) %}
 <section class="analysis-panel" id="calendar"><h2>事件日历与改期记录</h2>
 <p class="muted">只有日期时不假定盘前或盘后；宏观日历不包含市场一致预期。改期会保留旧版本。</p>
+<p class="muted">当前展示 {{ data.calendar|length }} / {{ record_counts.get('calendar', data.calendar|length) }} 个事件的最新安排；展开查看全部。</p>
 <div class="table-scroll" tabindex="0" role="region" aria-label="当前事件日历，可横向滚动"><table><thead><tr><th>时间与时区</th><th>事件</th><th>确认状态 / 版本</th><th>来源</th></tr></thead><tbody>
 {% for item in data.calendar %}<tr><td>{{ calendar_time(item) }}</td><td>{{ item.title }}</td><td>{{ calendar_status_labels.get(item.status, item.status) }}<small>第 {{ item.revision }} 版</small></td><td><a href="{{ item.source_url }}" target="_blank" rel="noopener noreferrer">{{ source_name(item.source) }} ↗</a><small>核对：{{ short_time(item.observed_at) }}</small></td></tr>{% else %}<tr><td colspan="4">尚无可用事件安排。可从官方公告补录；缺失不表示未来没有事件。</td></tr>{% endfor %}
 </tbody></table></div>
-<details class="calendar-history"><summary>查看日历版本记录 · {{ data.calendar_revisions|length }} 条</summary>
-<p class="muted">包含首次记录与后续修订。核对时间表示系统何时保存该版本。</p>
-<div class="table-scroll" tabindex="0" role="region" aria-label="日历版本记录，可横向滚动"><table><thead><tr><th>事件 / 版本</th><th>当时安排</th><th>状态</th><th>出处与核对时间</th></tr></thead><tbody>
-{% for item in data.calendar_revisions %}<tr><td>{{ item.title }}<small>第 {{ item.revision }} 版</small></td><td>{{ calendar_time(item) }}</td><td>{{ calendar_status_labels.get(item.status, item.status) }}</td><td><a href="{{ item.source_url }}" target="_blank" rel="noopener noreferrer">{{ source_name(item.source) }} ↗</a><small>{{ short_time(item.observed_at) }}</small></td></tr>{% else %}<tr><td colspan="4">暂无保存的日历版本。</td></tr>{% endfor %}
-</tbody></table></div></details>
+{{ records_browser('calendar', '查看全部事件的最新安排', record_counts.get('calendar', data.calendar|length), selected, data.as_of) }}
+{{ records_browser('calendar_revisions', '查看日历版本记录', record_counts.get('calendar_revisions', data.calendar_revisions|length), selected, data.as_of) }}
 <details><summary>登记 / 修订官方事件安排</summary><form class="research-form" data-endpoint="/api/v1/research/securities/{{ selected }}/calendar">
 <label>事件标识（修改已有事件时从建议中选择）<input name="event_key" list="company-calendar-keys" required placeholder="新事件可填 2026Q3-earnings"><datalist id="company-calendar-keys">{% for event in data.calendar if event.security_id == selected %}<option value="{{ event.event_key }}">{{ event.title }} · {{ event.scheduled_date }}</option>{% endfor %}</datalist></label><label>标题<input name="title" required></label>
 <label>类型<select name="event_type"><option value="earnings">财报</option><option value="dividend">除息 / 分红</option><option value="other">其他催化</option></select></label>
@@ -43,13 +52,18 @@
 <section class="analysis-panel" id="facts"><h2>原始披露与财务事实</h2>
 <details><summary>登记公司投资者关系页面</summary><form class="research-form" data-method="PUT" data-endpoint="/api/v1/research/securities/{{ selected }}/official-source"><label>公司 IR 页面<input name="official_ir_url" type="url" required value="{{ research.security.official_ir_url or '' }}"></label><label><input name="confirmed_company_site" type="checkbox" required>我已确认该页面属于当前公司</label><button class="secondary">保存官方来源</button><p role="status"></p></form><p class="muted">登记后，可保存同网站发布的财报、指引和事件原文。系统不自动抓取未核实的公司域名。</p></details>
 <p class="muted">保留财务期间、单位和提交版本。SEC 标准标签不保证覆盖分部、自定义口径或所有公司指引。</p>
+<p class="muted">当前展示 {{ data.disclosures[:12]|length }} / {{ record_counts.get('disclosures', data.disclosures|length) }} 份披露，{{ data.financial_facts[:24]|length }} / {{ record_counts.get('financial_facts', data.financial_facts|length) }} 条财务事实。</p>
 {% for item in data.disclosures[:12] %}<article class="social-context-post"><a href="{{ item.source_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a><p>{{ item.excerpt or '已保存出处，正文仍需打开原始文件核对。' }}</p><small>{{ item.source }} · {{ item.content_status }} · 发布 {{ item.published_at or '未知' }} · 获取 {{ item.observed_at }}</small></article>{% endfor %}
 <div class="table-scroll"><table><thead><tr><th>事实</th><th>期间</th><th>数值 / 单位</th><th>原文与可用时间</th></tr></thead><tbody>{% for fact in data.financial_facts[:24] %}<tr><td>{{ fact.concept }}</td><td>{{ fact.period_start or '' }} 至 {{ fact.period_end }}</td><td>{{ fact.value }} {{ fact.unit }}</td><td><a href="{{ fact.source_url }}" target="_blank" rel="noopener noreferrer">{{ fact.form }} {{ fact.accession }} ↗</a><small>{{ fact.available_at }}</small></td></tr>{% else %}<tr><td colspan="4">尚未获得可验证财务事实，请刷新来源或登记官方披露。</td></tr>{% endfor %}</tbody></table></div>
+{{ records_browser('disclosures', '查看全部原始披露', record_counts.get('disclosures', data.disclosures|length), selected, data.as_of) }}
+{{ records_browser('financial_facts', '查看全部财务事实', record_counts.get('financial_facts', data.financial_facts|length), selected, data.as_of) }}
 <details><summary>登记 A / HK / US 官方原文</summary><form class="research-form" data-endpoint="/api/v1/research/securities/{{ selected }}/disclosures"><label>关联已有报道（可选）<select name="article_id" data-related-report><option value="">仅登记原文，不关联报道</option>{% for report in research.related_reports %}<option value="{{ report.article_id }}" data-event-id="{{ report.event_id }}">{{ report.event_title }} · {{ report.title }}</option>{% endfor %}</select></label><input type="hidden" name="event_id"><label>标题<input name="title" required></label><label>原文链接<input name="source_url" type="url" required></label><label>实际发布时间（含时区，可留空）<input name="published_at" placeholder="2026-09-16T08:00:00+08:00"></label><label>待核对的原文摘录<textarea name="excerpt" maxlength="10000"></textarea></label><button class="secondary">保存原文出处</button><p role="status"></p></form></details>
 </section>
 <section class="analysis-panel" id="expectations"><h2>发布前预期与实际值</h2>
 <p class="muted">只有发布前已保存、期间和单位一致的预期才可比较。后补数据不会冒充当时已知；提供方估计不等于纯市场一致预期。</p>
+<p class="muted">当前展示 {{ data.expectations|length }} / {{ record_counts.get('expectations', data.expectations|length) }} 条预期；展开查看全部。</p>
 {% for item in data.expectations %}<p>{{ item.metric }}：{{ item.value }} {{ item.unit }} · {{ '发布前已记录' if item.is_pre_release else '后获知 / 不用于发布前比较' }} · {{ item.source }} · {{ item.observed_at }}</p>{% else %}<p>暂无有效的发布前预期，不能判断是否“超预期”。</p>{% endfor %}
+{{ records_browser('expectations', '查看全部发布前预期与指引', record_counts.get('expectations', data.expectations|length), selected, data.as_of) }}
 <details><summary>在发布前记录预期 / 公司指引</summary><form class="research-form" data-endpoint="/api/v1/research/securities/{{ selected }}/expectations"><label>关联事件<select name="event_key" required>{% for event in data.calendar if event.security_id == selected %}<option value="{{ event.event_key }}">{{ event.title }} · {{ event.scheduled_date }}</option>{% endfor %}</select></label><label>指标<input name="metric" required placeholder="eps / revenue / 指引指标"></label><label>预期数值<input name="value" type="number" step="any" required></label><label>单位<input name="unit" required placeholder="USD/share 或 USD"></label><label>财务期间<input name="financial_period" required placeholder="2026Q3"></label><label>出处<input name="source_url" type="url" required></label><label>出处声明的预期时间（含时区，可空）<input name="expected_at"></label><button class="secondary">记录当前可知的预期</button><p role="status"></p></form></details>
 </section>
 <section class="analysis-panel" id="financial-results"><h2>季度 / TTM 与预期差</h2><p class="muted">TTM 指最近连续 12 个月；仅在相同指标、单位和实际财务期间可比时计算。</p>

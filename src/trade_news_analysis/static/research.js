@@ -78,6 +78,97 @@ document.addEventListener('submit', async event => {
     controls.forEach(([button, disabled]) => { button.disabled = disabled; });
   }
 });
+const recordsState = new WeakMap();
+function recordTime(value) {
+  if (!value) return '未知';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) :
+    date.toLocaleString('zh-CN', {hour12: false, timeZoneName: 'short'});
+}
+function renderResearchRecord(kind, record) {
+  const card = document.createElement('article'); card.className = 'social-context-post';
+  const add = (tag, text) => {
+    const element = document.createElement(tag); element.textContent = text; card.appendChild(element);
+  };
+  if (kind === 'financial_facts') {
+    add('h3', record.concept || '财务事实');
+    add('p', `${record.value ?? '未知'} ${record.unit || ''} · ${record.period_start || '未知'} 至 ${record.period_end || '未知'}`);
+    add('p', `${record.form || ''} ${record.accession || ''} · 财务期间：${record.fiscal_period || '未知'}`);
+  } else if (kind === 'disclosures') {
+    add('h3', record.title || '原始披露');
+    add('p', record.excerpt || '已保存出处，正文仍需打开原始文件核对。');
+    add('p', `内容状态：${record.content_status || '未知'} · 发布：${recordTime(record.published_at)}`);
+  } else if (kind === 'expectations') {
+    add('h3', `${record.metric || '预期'} · ${record.financial_period || '期间未知'}`);
+    add('p', `${record.value ?? '未知'} ${record.unit || ''} · ${record.is_pre_release ? '发布前已记录' : '后获知 / 不用于发布前比较'}`);
+    add('p', `关联事件：${record.event_key || '未知'} · 出处声明时间：${recordTime(record.expected_at)}`);
+  } else {
+    const statuses = {scheduled: '已安排', confirmed: '已确认', estimated: '预计', provider_reported: '提供方披露', reported: '已公布', released: '已公布', completed: '已完成', cancelled: '已取消'};
+    const precision = {date: '仅日期', datetime: '精确时间', bmo: '盘前', amc: '盘后', dmh: '盘中'};
+    add('h3', `${record.title || '事件安排'} · 第 ${record.revision} 版`);
+    add('p', `${recordTime(record.scheduled_at || record.scheduled_date)} · 事件时区：${record.timezone || '未知'} · ${precision[record.time_precision] || record.time_precision || '精度未知'}`);
+    add('p', `${statuses[record.status] || record.status || '未知'} · 事件标识：${record.event_key || '未知'}`);
+  }
+  add('small', `来源：${record.source || '未知'} · 可知时间：${recordTime(record.available_at)} · 核对时间：${recordTime(record.observed_at)}`);
+  try {
+    const url = new URL(record.source_url);
+    if (['http:', 'https:'].includes(url.protocol)) {
+      const link = document.createElement('a'); link.textContent = '查看原始出处 ↗';
+      link.href = url.href; link.target = '_blank'; link.rel = 'noopener noreferrer'; card.appendChild(link);
+    }
+  } catch (_) { /* A missing source remains visible as a record without a link. */ }
+  return card;
+}
+function extendCalendarChoices(details, records) {
+  const workbench = details.closest('.research-workbench');
+  records.filter(record => record.security_id === Number(details.dataset.recordsSecurityId)).forEach(record => {
+    workbench.querySelectorAll('select[name="event_key"], #company-calendar-keys').forEach(choices => {
+      if ([...choices.querySelectorAll('option')].some(option => option.value === record.event_key)) return;
+      const selected = choices.value;
+      const option = document.createElement('option'); option.value = record.event_key;
+      option.textContent = `${record.title} · ${record.scheduled_date}`; choices.appendChild(option);
+      if (choices instanceof HTMLSelectElement) choices.value = selected;
+    });
+  });
+}
+async function loadResearchRecords(details) {
+  const state = recordsState.get(details) || {loading: false, loaded: false, cursor: null, count: 0};
+  recordsState.set(details, state);
+  if (state.loading || (state.loaded && !state.cursor)) return;
+  const button = details.querySelector('[data-records-more]');
+  const status = details.querySelector('[data-records-status]');
+  state.loading = true; button.disabled = true; status.textContent = '正在读取资料…';
+  const query = new URLSearchParams({kind: details.dataset.researchRecords, limit: '20', as_of: details.dataset.recordsAsOf});
+  if (state.cursor) query.set('before_id', state.cursor);
+  try {
+    const result = await window.RunPoller.request(details.dataset.recordsEndpoint + '?' + query.toString());
+    if (!details.isConnected) return;
+    const fragment = document.createDocumentFragment();
+    result.items.forEach(record => fragment.appendChild(renderResearchRecord(details.dataset.researchRecords, record)));
+    details.querySelector('[data-records-list]').appendChild(fragment);
+    if (details.dataset.researchRecords === 'calendar') extendCalendarChoices(details, result.items);
+    state.loaded = true; state.cursor = result.next_cursor; state.count += result.items.length;
+    details.querySelector('[data-records-count]').textContent = `已读取 ${state.count} / ${result.total} 条`;
+    button.hidden = !state.cursor; button.textContent = '读取更多';
+    status.textContent = state.cursor ? '本页已读取，可继续读取更早的记录。' :
+      (state.count ? '已读取全部记录。' : '暂无保存的记录。');
+  } catch (error) {
+    if (!details.isConnected) return;
+    status.textContent = `读取失败：${error.message}。已读取的记录保留，可重试。`;
+    button.hidden = false; button.textContent = '重试读取';
+  } finally { state.loading = false; button.disabled = false; }
+}
+document.addEventListener('toggle', event => {
+  const details = event.target;
+  if (details.matches?.('[data-research-records]') && details.open && !recordsState.get(details)?.loaded) {
+    loadResearchRecords(details);
+  }
+}, true);
+document.addEventListener('click', event => {
+  const button = event.target.closest?.('[data-records-more]');
+  if (button && !button.disabled) loadResearchRecords(button.closest('[data-research-records]'));
+});
 const refreshButton = document.getElementById('refresh-research');
 if (refreshButton) {
   const storageKey = 'research-active-run';
@@ -117,7 +208,7 @@ if (calibrationData) {
   const data = JSON.parse(calibrationData.textContent);
   const root = document.getElementById('calibration-content');
   const labels = {
-    policy_version: '规则版本', evidence_rule_version: '证据规则', recording_version: '行动记录口径', evaluation_version: '评估口径',
+    policy_version: '规则版本', evidence_rule_version: '证据规则', freshness_rule_version: '新鲜度规则', by_freshness_rule_version: '按新鲜度规则分组', recording_version: '行动记录口径', evaluation_version: '评估口径',
     market: '市场', horizon: '周期', action_code: '行动',
     sample_size: '成熟样本', count: '样本数', execution_ready: '执行条件齐备',
     hit_rate: '方向命中率', mean_net_return_pct: '平均扣成本收益 %',
@@ -144,7 +235,7 @@ if (calibrationData) {
   const format = value => value === null || value === undefined ? '未知' :
     typeof value === 'boolean' ? (value ? '是' : '否') :
     typeof value === 'number' ? (Number.isInteger(value) ? String(value) : value.toFixed(3)) :
-    ({descriptive_only:'仅描述观察',insufficient_samples:'样本不足',bullish:'偏多',bearish:'偏空',neutral:'无方向',unassessed:'尚未评估',queued:'待验证',not_mature:'等待成熟',source_failed:'来源失败',history_missing:'历史行情缺失',adjustment_unverified:'复权未核验',currency_mismatch:'币种不一致',volume_unknown:'成交量未知',price_invalid:'价格无效',calendar_unavailable:'交易日历不可用',suspension_limit:'停牌超出本批检查范围','original-sources-v2':'原始出处去重 v2','execution-actions-v2':'执行动作 v2','legacy-v1':'历史记录 v1'}[value] || String(value));
+    ({descriptive_only:'仅描述观察',insufficient_samples:'样本不足',bullish:'偏多',bearish:'偏空',neutral:'无方向',unassessed:'尚未评估',queued:'待验证',not_mature:'等待成熟',source_failed:'来源失败',history_missing:'历史行情缺失',adjustment_unverified:'复权未核验',currency_mismatch:'币种不一致',volume_unknown:'成交量未知',price_invalid:'价格无效',calendar_unavailable:'交易日历不可用',suspension_limit:'停牌超出本批检查范围','original-sources-v2':'原始出处去重 v2','execution-actions-v2':'执行动作 v2','legacy-v1':'历史记录 v1','exchange-close-sessions-v1':'交易所收盘时效 v1','weekday-sessions-v1':'历史工作日时效 v1','dated-history-v1':'实际历史窗口 v1','dated-history-v2':'实际历史窗口 v2','strict-sessions-v3':'完整交易日验证 v3'}[value] || String(value));
   function renderObject(obj, parent) {
     Object.entries(obj).forEach(([key, value]) => {
       if (Array.isArray(value)) {

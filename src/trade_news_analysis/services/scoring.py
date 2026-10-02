@@ -12,10 +12,13 @@ from sqlalchemy.orm import Session, selectinload
 
 from ..models import Event, EventSecurityImpact, Security, SecuritySignalSnapshot
 from .evidence import EVIDENCE_RULE_VERSION, is_narrative_only
+from .market_research import quote_session_age
 
 HORIZONS = (1, 5, 20)
 SIGNAL_TTL_MULTIPLIER = 3
 MIN_SIGNAL_CONFIDENCE = 0.15
+FRESHNESS_RULE_VERSION = "exchange-close-sessions-v1"
+LEGACY_FRESHNESS_RULE_VERSION = "weekday-sessions-v1"
 SCORE_WEIGHTS = {
     "demand_certainty": 20.0,
     "transmission_clarity": 20.0,
@@ -27,6 +30,10 @@ SCORE_WEIGHTS = {
     "verification_speed": 5.0,
 }
 DIRECTION_SIGN = {"bullish": 1.0, "neutral": 0.0, "bearish": -1.0}
+
+
+def freshness_rule_version(components: Mapping[str, Any] | None) -> str:
+    return str((components or {}).get("freshness_rule_version") or LEGACY_FRESHNESS_RULE_VERSION)
 
 
 def evidence_rule_version(components: Mapping[str, Any] | None) -> str:
@@ -60,7 +67,7 @@ def evidence_quality(source_count: int) -> float:
 
 
 def trading_sessions_since(occurred_at: datetime | None, as_of: datetime) -> int:
-    """Count weekday sessions without assuming a single market timezone."""
+    """Legacy weekday approximation for callers without a known exchange."""
     if occurred_at is None:
         return 0
     start = _utc(occurred_at).date()
@@ -163,11 +170,16 @@ def aggregate_security(
         horizon_impact = item.impacts[str(horizon)]
         confidence = float(horizon_impact["confidence"])
         direction = str(horizon_impact["direction"])
-        age_sessions = trading_sessions_since(
-            item.event.first_disclosed_at or item.event.occurred_at or item.created_at, as_of
+        age_sessions = quote_session_age(
+            security.market,
+            _utc(item.event.first_disclosed_at or item.event.occurred_at or item.created_at),
+            _utc(as_of),
         )
-        expired = age_sessions > horizon * SIGNAL_TTL_MULTIPLIER
-        decay = 0.0 if expired else freshness_decay(age_sessions, horizon)
+        blocked = age_sessions is None
+        expired = age_sessions is not None and age_sessions > horizon * SIGNAL_TTL_MULTIPLIER
+        decay = (
+            0.0 if age_sessions is None or expired else freshness_decay(age_sessions, horizon)
+        )
         sign = DIRECTION_SIGN.get(direction, 0.0)
         base_contribution = sign * item.opportunity_score * confidence
         contribution = base_contribution * decay
@@ -179,6 +191,9 @@ def aggregate_security(
                 "opportunity_score": item.opportunity_score,
                 "confidence": confidence,
                 "age_sessions": age_sessions,
+                "freshness_rule_version": FRESHNESS_RULE_VERSION,
+                "freshness_status": "blocked" if blocked else "ready",
+                "freshness_reason": "交易日历不可用，无法确认事件时效" if blocked else None,
                 "decay": round(decay, 4),
                 "expired": expired,
                 "base_contribution": round(base_contribution, 4),
@@ -192,7 +207,8 @@ def aggregate_security(
         {
             int(item["event_id"])
             for item in contributions
-            if not item["expired"] and item["direction"] in {"bullish", "bearish"}
+            if not item["expired"] and item["freshness_status"] == "ready"
+            and item["direction"] in {"bullish", "bearish"}
         }
     )
     return SecuritySignalSnapshot(
@@ -206,6 +222,14 @@ def aggregate_security(
         evidence_event_ids=active_event_ids,
         components={
             "evidence_rule_version": evidence_rule_version({"events": contributions}),
+            "freshness_rule_version": FRESHNESS_RULE_VERSION,
+            "market": security.market,
+            "freshness_status": "blocked" if any(
+                item["freshness_status"] == "blocked" for item in contributions
+            ) else "ready",
+            "freshness_blockers": ["交易日历不可用，无法确认事件时效"] if any(
+                item["freshness_status"] == "blocked" for item in contributions
+            ) else [],
             "research_score": round(research_score, 2),
             "decision_score": round(score, 2),
             "events": contributions,
@@ -273,7 +297,10 @@ def rebuild_signal_snapshots(
                     rank=None,
                     evidence_event_ids=[],
                     components={"research_score": 0.0, "decision_score": 0.0, "events": [],
-                                "evidence_rule_version": EVIDENCE_RULE_VERSION},
+                                "evidence_rule_version": EVIDENCE_RULE_VERSION,
+                                "freshness_rule_version": FRESHNESS_RULE_VERSION,
+                                "market": security.market,
+                                "freshness_status": "ready", "freshness_blockers": []},
                 )
             if snapshot and (
                 previous is None or _snapshot_state(previous) != _snapshot_state(snapshot)

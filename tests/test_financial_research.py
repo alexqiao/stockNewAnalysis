@@ -6,11 +6,16 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
+from sqlalchemy import event as sa_event
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from trade_news_analysis.models import Security
-from trade_news_analysis.research_data_models import ResearchExpectation, ResearchFinancialFact
+from trade_news_analysis.research_data_models import (
+    ResearchCalendarRevision,
+    ResearchExpectation,
+    ResearchFinancialFact,
+)
 from trade_news_analysis.services.financial_research import get_financial_research
 from trade_news_analysis.services.research_data import upsert_calendar
 
@@ -359,3 +364,161 @@ def test_metric_release_time_and_source_are_independent_of_later_other_metric(
     )
     eps = get_financial_research(session, sid(session), NOW + timedelta(hours=1))["surprises"][0]
     assert eps["status"] == "unknown"
+
+
+def test_summary_prioritizes_key_groups_and_loads_only_latest_period_versions(
+    session: Session,
+) -> None:
+    original_time = NOW - timedelta(days=3)
+    for index, (start, end) in enumerate(PERIODS):
+        fact(session, start, end, (index + 1) * 10,
+             observed=original_time, available=original_time)
+    for revision in range(1, 49):
+        fact(session, *PERIODS[0], 10 + revision,
+             observed=NOW - timedelta(days=1) + timedelta(minutes=revision),
+             available=original_time)
+    important = (
+        "us-gaap:NetIncomeLoss", "us-gaap:OperatingIncomeLoss",
+        "us-gaap:NetCashProvidedByUsedInOperatingActivities",
+        "us-gaap:EarningsPerShareDiluted", "us-gaap:Assets",
+    )
+    for concept in important:
+        fact(session, None, date(2026, 6, 30), 1, concept=concept)
+    for index in range(35):
+        fact(session, None, date(2024, 12, 31), 1, concept=f"us-gaap:RevenueComponent{index}")
+    for index in range(45):
+        fact(session, None, date(2026, 6, 30), 1, concept=f"us-gaap:OtherMaterial{index}")
+    # Unavailable revisions must not displace an observable older value.
+    fact(session, *PERIODS[0], 999, observed=NOW + timedelta(days=1), available=original_time)
+    identity = sid(session)
+    full = get_financial_research(session, identity, NOW)
+    session.expunge_all()
+    loaded: list[ResearchFinancialFact] = []
+
+    def capture(_session: Session, instance: Any) -> None:
+        if isinstance(instance, ResearchFinancialFact):
+            loaded.append(instance)
+
+    sa_event.listen(session, "loaded_as_persistent", capture)
+    try:
+        summary = get_financial_research(session, identity, NOW, summary=True)
+    finally:
+        sa_event.remove(session, "loaded_as_persistent", capture)
+    assert len(full["metrics"]) == 86
+    assert len(summary["metrics"]) == 24
+    assert summary["counts"]["metrics"] == 86
+    assert summary["counts"]["metrics_shown"] == 24
+    assert summary["truncated"]["metrics"] is True
+    concepts = {metric["concept"] for metric in summary["metrics"]}
+    assert set(important).issubset(concepts)
+    revenue = next(
+        metric for metric in summary["metrics"] if metric["concept"] == "us-gaap:Revenues"
+    )
+    assert revenue == next(metric for metric in full["metrics"]
+                           if metric["concept"] == "us-gaap:Revenues")
+    assert revenue["ttm"]["value"] == 148
+    assert revenue["periods_count"] == 4
+    assert len(loaded) == sum(metric["periods_count"] for metric in summary["metrics"])
+    assert len(loaded) == 27
+    assert "counts" not in full
+    assert "summary" not in full
+
+
+def test_summary_preserves_annual_plus_ytd_arithmetic_without_period_limit(
+    session: Session,
+) -> None:
+    fact(session, date(2025, 1, 1), date(2025, 12, 31), 400)
+    fact(session, date(2025, 1, 1), date(2025, 6, 30), 150)
+    fact(session, date(2026, 1, 1), date(2026, 6, 30), 200)
+    for year in range(2000, 2025):
+        fact(session, date(year, 1, 1), date(year, 12, 31), 100)
+
+    summary = get_financial_research(session, sid(session), NOW, summary=True)
+
+    assert summary["metrics"] == get_financial_research(session, sid(session), NOW)["metrics"]
+    assert summary["metrics"][0]["ttm"]["value"] == 450
+    assert summary["metrics"][0]["periods_count"] == 28
+    assert summary["truncated"]["metrics"] is False
+
+
+def test_summary_loads_full_selected_event_history_and_keeps_first_release_boundary(
+    session: Session,
+) -> None:
+    initial = event(session, now=NOW - timedelta(days=5), details={}, day=date(2026, 9, 30))
+    expectation(session, initial, now=NOW - timedelta(days=5), value=1)
+    first_actual = event(
+        session, now=NOW - timedelta(days=3), day=date(2026, 9, 30),
+        details={"epsActual": 2, "eps_unit": "USD/share"},
+    )
+    expectation(session, initial, now=NOW - timedelta(days=2), value=7)
+    for revision in range(32):
+        event(session, now=NOW - timedelta(days=1) + timedelta(minutes=revision),
+              day=date(2026, 9, 30), details={"epsActual": 3 + revision, "eps_unit": "USD/share"})
+    for index in range(30):
+        for revision in range(4):
+            upsert_calendar(
+                session, security_id=sid(session), event_key=f"other:{index}", title="财报",
+                event_type="earnings", scheduled_date=date(2026, 8, 31) - timedelta(days=index),
+                scheduled_at=None, timezone="America/New_York", status="provider_reported",
+                source="finnhub", source_url=URL,
+                details={"year": 2026, "quarter": 2, "epsActual": revision + 1,
+                         "eps_unit": "USD/share", "revenueActual": revision + 100,
+                         "revenue_unit": "USD"},
+                now=NOW - timedelta(days=1) + timedelta(minutes=revision),
+            )
+    identity = sid(session)
+    first_actual_id = first_actual.id
+    initial_id = initial.id
+    full = get_financial_research(session, identity, NOW)
+    session.expunge_all()
+    loaded: list[ResearchCalendarRevision] = []
+
+    def capture(_session: Session, instance: Any) -> None:
+        if isinstance(instance, ResearchCalendarRevision):
+            loaded.append(instance)
+
+    sa_event.listen(session, "loaded_as_persistent", capture)
+    try:
+        summary = get_financial_research(session, identity, NOW, summary=True)
+    finally:
+        sa_event.remove(session, "loaded_as_persistent", capture)
+    assert summary["counts"]["surprise_events"] == 31
+    assert summary["counts"]["surprise_events_shown"] == 20
+    assert summary["counts"]["surprises"] == 61
+    assert len(summary["surprises"]) == 20
+    assert summary["truncated"]["surprises"] is True
+    assert len({row.event_key for row in loaded}) == 20
+    assert initial_id in {row.id for row in loaded}
+    assert first_actual_id in {row.id for row in loaded}
+    target = next(row for row in summary["surprises"] if row["event_key"] == "finnhub:q2")
+    assert target == next(row for row in full["surprises"] if row["event_key"] == "finnhub:q2")
+    assert target["expected"] == 1
+    assert target["difference"] == 33
+
+
+def test_summary_historical_query_and_empty_metadata_remain_point_in_time(session: Session) -> None:
+    fact(session, *PERIODS[0], 10, observed=NOW + timedelta(days=1), available=NOW)
+    event(session, now=NOW + timedelta(days=1), details={"epsActual": 2, "eps_unit": "USD/share"})
+
+    summary = get_financial_research(session, sid(session), NOW, summary=True)
+
+    assert summary["metrics"] == []
+    assert summary["surprises"] == []
+    assert summary["counts"]["metrics"] == 0
+    assert summary["counts"]["surprises"] == 0
+    assert summary["truncated"] == {"metrics": False, "surprises": False}
+    assert summary["gaps"] == get_financial_research(session, sid(session), NOW)["gaps"]
+
+
+@pytest.mark.parametrize("actual", [True, False, 0, "0", "invalid", None, {"value": 1}])
+def test_summary_actual_count_keeps_complete_query_type_validation(
+    session: Session, actual: Any,
+) -> None:
+    event(session, now=NOW, details={"epsActual": actual, "eps_unit": "USD/share"})
+    full = get_financial_research(session, sid(session), NOW)
+
+    summary = get_financial_research(session, sid(session), NOW, summary=True)
+
+    assert summary["surprises"] == full["surprises"]
+    assert summary["counts"]["surprises"] == len(full["surprises"])
+    assert summary["truncated"]["surprises"] is False

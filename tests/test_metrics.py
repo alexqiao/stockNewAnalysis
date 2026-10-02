@@ -11,6 +11,10 @@ from trade_news_analysis.models import Security, SecuritySignalSnapshot, SignalO
 from trade_news_analysis.services.evaluation import EVALUATION_VERSION
 from trade_news_analysis.services.evidence import EVIDENCE_RULE_VERSION
 from trade_news_analysis.services.metrics import _rank_ic_summary, build_metrics
+from trade_news_analysis.services.scoring import (
+    FRESHNESS_RULE_VERSION,
+    LEGACY_FRESHNESS_RULE_VERSION,
+)
 
 
 def metric_row(
@@ -27,7 +31,8 @@ def metric_row(
         score=score,
         direction="bullish",
         components={"research_score": score, "decision_score": score,
-                    "evidence_rule_version": EVIDENCE_RULE_VERSION},
+                    "evidence_rule_version": EVIDENCE_RULE_VERSION,
+                    "freshness_rule_version": FRESHNESS_RULE_VERSION},
     )
     outcome = SignalOutcome(snapshot=snapshot, excess_return_pct=excess_return)
     return outcome, snapshot, security
@@ -101,7 +106,8 @@ def test_build_metrics_uses_full_cross_section_for_rank_ic(session: Session) -> 
             conflict=0,
             rank=rank,
             components={"research_score": score, "decision_score": score,
-                    "evidence_rule_version": EVIDENCE_RULE_VERSION},
+                    "evidence_rule_version": EVIDENCE_RULE_VERSION,
+                    "freshness_rule_version": FRESHNESS_RULE_VERSION},
         )
         session.add(snapshot)
         session.flush()
@@ -159,7 +165,8 @@ def test_build_metrics_excludes_unranked_and_deduplicates_entry_session(
             confidence=0.8,
             rank=1,
             components={"research_score": 20 + offset, "decision_score": 20 + offset,
-                        "evidence_rule_version": EVIDENCE_RULE_VERSION},
+                        "evidence_rule_version": EVIDENCE_RULE_VERSION,
+                        "freshness_rule_version": FRESHNESS_RULE_VERSION},
         )
         session.add(snapshot)
         session.flush()
@@ -190,7 +197,8 @@ def test_build_metrics_excludes_unranked_and_deduplicates_entry_session(
         confidence=0.8,
         rank=None,
         components={"research_score": -20, "decision_score": -20,
-                    "evidence_rule_version": EVIDENCE_RULE_VERSION},
+                    "evidence_rule_version": EVIDENCE_RULE_VERSION,
+                    "freshness_rule_version": FRESHNESS_RULE_VERSION},
     )
     session.add(unranked)
     session.flush()
@@ -236,6 +244,9 @@ def test_metrics_keep_evaluation_versions_separate(
             horizon=5, score=70, direction="bullish", rank=1, confidence=0.8,
             components={"decision_score": 70, "evidence_rule_version": (
                 EVIDENCE_RULE_VERSION if version == EVALUATION_VERSION else "legacy-v1"
+            ), "freshness_rule_version": (
+                FRESHNESS_RULE_VERSION if version == EVALUATION_VERSION
+                else LEGACY_FRESHNESS_RULE_VERSION
             )},
         )
         session.add(snapshot)
@@ -268,7 +279,9 @@ def test_same_validation_version_never_mixes_evidence_rules(session: Session) ->
     baseline = datetime(2026, 1, 6, 14, 30, tzinfo=UTC)
     rules = [None, EVIDENCE_RULE_VERSION, "mixed:legacy-v1+original-sources-v2"]
     for offset, rule in enumerate(rules):
-        components: dict[str, Any] = {"decision_score": 70}
+        components: dict[str, Any] = {
+            "decision_score": 70, "freshness_rule_version": FRESHNESS_RULE_VERSION,
+        }
         if rule is not None:
             components["evidence_rule_version"] = rule
         snapshot = SecuritySignalSnapshot(
@@ -294,3 +307,41 @@ def test_same_validation_version_never_mixes_evidence_rules(session: Session) ->
         "legacy-v1": 1, EVIDENCE_RULE_VERSION: 1, "mixed:legacy-v1+original-sources-v2": 1,
     }
     assert by_rule["legacy-v1"]["average_excess_return_pct"] == 1
+
+
+def test_metrics_never_mix_freshness_versions_or_rewrite_legacy(session: Session) -> None:
+    security = session.scalar(select(Security).where(Security.symbol == "AAPL"))
+    assert security is not None
+    baseline = datetime(2026, 1, 6, 14, 30, tzinfo=UTC)
+    snapshots = []
+    for offset, freshness in enumerate((None, FRESHNESS_RULE_VERSION)):
+        components: dict[str, Any] = {
+            "decision_score": 70, "evidence_rule_version": EVIDENCE_RULE_VERSION,
+        }
+        if freshness is not None:
+            components["freshness_rule_version"] = freshness
+        snapshot = SecuritySignalSnapshot(
+            security_id=security.id, as_of=baseline - timedelta(hours=2 - offset),
+            horizon=1, score=70, direction="bullish", rank=1, components=components,
+        )
+        session.add(snapshot)
+        session.flush()
+        snapshots.append(snapshot)
+        excess = -5 if freshness is None else 5
+        session.add(SignalOutcome(
+            snapshot_id=snapshot.id, evaluation_version=EVALUATION_VERSION,
+            baseline_at=baseline, observed_at=baseline + timedelta(hours=7),
+            entry_price=100, exit_price=100 + excess, benchmark_entry=100, benchmark_exit=100,
+            return_pct=excess, benchmark_return_pct=0, excess_return_pct=excess,
+            predicted_direction="bullish", actual_direction="bearish" if excess < 0 else "bullish",
+            correct=excess > 0,
+        ))
+    session.commit()
+    report = build_metrics(session)
+    assert report["sample_size"] == 1
+    assert report["average_excess_return_pct"] == 5
+    assert report["freshness_rule_version"] == FRESHNESS_RULE_VERSION
+    groups = report["by_freshness_rule_version"]
+    assert groups[LEGACY_FRESHNESS_RULE_VERSION]["sample_size"] == 1
+    assert groups[LEGACY_FRESHNESS_RULE_VERSION]["average_excess_return_pct"] == -5
+    assert "freshness_rule_version" not in snapshots[0].components

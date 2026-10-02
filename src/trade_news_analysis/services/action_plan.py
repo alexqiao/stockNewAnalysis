@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .market_research import quote_session_age
 from .scoring import SIGNAL_TTL_MULTIPLIER, trading_sessions_since
 
 
@@ -88,20 +89,24 @@ def build_action_plan(
             priority=20,
         )
 
-    components = (signal.get("components") or {}).get("events", []) if signal else []
+    signal_components = (signal.get("components") or {}) if signal else {}
+    market_name = signal_components.get("market")
+    components = signal_components.get("events", [])
     contributions = {
         item.get("event_id"): item.get("contribution", 0)
         for item in components if isinstance(item, Mapping) and not item.get("expired")
     } if isinstance(components, list) else {}
     eligible = []
     for event in event_checks:
-        occurred_at = _timestamp(event.get("occurred_at"))
+        occurred_at = _timestamp(event.get("first_disclosed_at") or event.get("occurred_at"))
         event_id = event.get("event_id")
+        age = (quote_session_age(str(market_name), occurred_at, now)
+               if market_name and occurred_at else trading_sessions_since(occurred_at, now))
         if (
             not isinstance(event_id, int) or isinstance(event_id, bool) or event_id <= 0
             or event.get("status") not in {"complete", "partial"} or occurred_at is None
             or occurred_at > now + timedelta(minutes=5)
-            or trading_sessions_since(occurred_at, now) > horizon * SIGNAL_TTL_MULTIPLIER
+            or age is None or age > horizon * SIGNAL_TTL_MULTIPLIER
         ):
             continue
         contribution = contributions.get(event_id, 0)

@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import or_, select
+from sqlalchemy import Select, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
@@ -424,10 +424,63 @@ def _record_dict(row: Any) -> dict[str, Any]:
     return {column.name: _json_value(getattr(row, column.name)) for column in row.__table__.columns}
 
 
+RESEARCH_RECORD_MODELS: dict[str, Any] = {
+    "financial_facts": ResearchFinancialFact,
+    "disclosures": ResearchDisclosure,
+    "calendar_revisions": ResearchCalendarRevision,
+    "calendar": ResearchCalendarRevision,
+    "expectations": ResearchExpectation,
+}
+
+
+def _research_record_query(
+    kind: str, security_id: int, current: datetime,
+) -> Select[tuple[Any]]:
+    if kind not in RESEARCH_RECORD_MODELS:
+        raise ValueError("未知研究记录类型")
+    model = RESEARCH_RECORD_MODELS[kind]
+    scope = (or_(model.security_id == security_id, model.security_id.is_(None))
+             if kind in {"calendar", "calendar_revisions"} else model.security_id == security_id)
+    visible = (scope, model.observed_at <= current, model.available_at <= current)
+    if kind == "calendar":
+        latest = select(
+            model.id,
+            func.row_number().over(
+                partition_by=model.event_key,
+                order_by=(model.revision.desc(), model.id.desc()),
+            ).label("recency"),
+        ).where(*visible).subquery()
+        return select(model).join(latest, model.id == latest.c.id).where(latest.c.recency == 1)
+    return select(model).where(*visible)
+
+
+def research_record_page(
+    session: Session, security_id: int, kind: str, *, limit: int = 20,
+    before_id: int | None = None, now: datetime | None = None,
+) -> dict[str, Any]:
+    _security(session, security_id)
+    if not 1 <= limit <= 100 or (before_id is not None and before_id <= 0):
+        raise ValueError("分页条数必须为 1 至 100，游标必须为正整数")
+    current = _aware(now or datetime.now(UTC))
+    query = _research_record_query(kind, security_id, current)
+    total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
+    model = RESEARCH_RECORD_MODELS[kind]
+    if before_id is not None:
+        query = query.where(model.id < before_id)
+    records = list(session.scalars(query.order_by(model.id.desc()).limit(limit + 1)))
+    items = records[:limit]
+    return {
+        "items": [_record_dict(row) for row in items], "total": total,
+        "next_cursor": items[-1].id if len(records) > limit else None,
+        "as_of": current.isoformat(),
+    }
+
+
 def get_research_data(
     session: Session,
     security_id: int,
     now: datetime | None = None,
+    *, summary: bool = False,
 ) -> dict[str, Any]:
     _security(session, security_id)
     current = _aware(now or datetime.now(UTC))
@@ -443,6 +496,7 @@ def get_research_data(
             ResearchFinancialFact.available_at.desc(),
             ResearchFinancialFact.id.desc(),
         )
+        .limit(24 if summary else None)
     ).all()
     disclosures = session.scalars(
         select(ResearchDisclosure)
@@ -452,6 +506,7 @@ def get_research_data(
             ResearchDisclosure.available_at <= current,
         )
         .order_by(ResearchDisclosure.observed_at.desc(), ResearchDisclosure.id.desc())
+        .limit(12 if summary else None)
     ).all()
     calendar_history = session.scalars(
         select(ResearchCalendarRevision)
@@ -464,11 +519,22 @@ def get_research_data(
             ResearchCalendarRevision.available_at <= current,
         )
         .order_by(ResearchCalendarRevision.revision.desc(), ResearchCalendarRevision.id.desc())
+        .limit(0 if summary else None)
     ).all()
     latest: dict[str, ResearchCalendarRevision] = {}
     for calendar in calendar_history:
         latest.setdefault(calendar.event_key, calendar)
     calendars = sorted(latest.values(), key=lambda row: (row.scheduled_date, row.id))
+    if summary:
+        day = current.date()
+        calendars = list(session.scalars(
+            _research_record_query("calendar", security_id, current).order_by(
+                case((ResearchCalendarRevision.scheduled_date >= day, 0), else_=1),
+                case((ResearchCalendarRevision.scheduled_date >= day,
+                      ResearchCalendarRevision.scheduled_date)).asc(),
+                ResearchCalendarRevision.scheduled_date.desc(), ResearchCalendarRevision.id.desc(),
+            ).limit(20)
+        ))
     expectations = session.scalars(
         select(ResearchExpectation)
         .where(
@@ -477,6 +543,7 @@ def get_research_data(
             ResearchExpectation.available_at <= current,
         )
         .order_by(ResearchExpectation.observed_at.desc(), ResearchExpectation.id.desc())
+        .limit(20 if summary else None)
     ).all()
     source_states = session.scalars(
         select(ResearchSourceState)
@@ -510,11 +577,17 @@ def get_research_data(
         gaps.append(
             {"source": "financial_facts", "status": "missing", "message": "暂无可用财务事实"}
         )
-    if not any(row.security_id == security_id for row in calendars):
+    company_calendar_present = (
+        session.scalar(_research_record_query("calendar", security_id, current).where(
+            ResearchCalendarRevision.security_id == security_id,
+        ).limit(1)) is not None if summary
+        else any(row.security_id == security_id for row in calendars)
+    )
+    if not company_calendar_present:
         gaps.append(
             {"source": "company_calendar", "status": "missing", "message": "公司事件日历尚未覆盖"}
         )
-    return {
+    result = {
         "as_of": current.isoformat(),
         "security_id": security_id,
         "financial_facts": [_record_dict(row) for row in facts],
@@ -526,3 +599,10 @@ def get_research_data(
         "coverage_gaps": gaps,
         "coverage": "已保存的来源范围；没有事件记录不等于没有事件",
     }
+    if summary:
+        result["record_counts"] = {
+            kind: session.scalar(select(func.count()).select_from(
+                _research_record_query(kind, security_id, current).subquery()
+            )) or 0 for kind in RESEARCH_RECORD_MODELS
+        }
+    return result

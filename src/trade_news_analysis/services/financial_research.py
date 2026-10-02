@@ -9,7 +9,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from ..models import Security
@@ -34,6 +34,9 @@ _ADDITIVE = {
     "costofrevenue",
     "costofgoodsandservicessold",
 }
+SUMMARY_METRIC_LIMIT = 24
+SUMMARY_SURPRISE_LIMIT = 20
+SUMMARY_EVENT_LIMIT = 20
 
 
 def _utc(value: datetime) -> datetime:
@@ -345,10 +348,117 @@ def _surprises(
     return result
 
 
+def _summary_fact_inputs(
+    session: Session, security_id: int, current: datetime,
+) -> tuple[list[ResearchFinancialFact], list[tuple[str, str, str]], int]:
+    from .analysis_context import _metric_priority
+
+    fact = ResearchFinancialFact
+    versions = select(
+        fact.id, fact.source, fact.concept, fact.unit, fact.period_end, fact.available_at,
+        func.row_number().over(
+            partition_by=(fact.source, fact.concept, fact.unit, fact.period_start, fact.period_end),
+            order_by=(fact.available_at.desc(), fact.observed_at.desc(), fact.id.desc()),
+        ).label("version_rank"),
+    ).where(
+        fact.security_id == security_id, fact.observed_at <= current, fact.available_at <= current,
+        fact.period_end <= current.date(), fact.value > float("-inf"), fact.value < float("inf"),
+        or_(fact.period_start.is_(None), fact.period_start <= fact.period_end),
+    ).subquery()
+    groups = select(
+        versions.c.source, versions.c.concept, versions.c.unit,
+        versions.c.period_end, versions.c.available_at,
+        func.row_number().over(
+            partition_by=(versions.c.source, versions.c.concept, versions.c.unit),
+            order_by=(versions.c.period_end.desc(), versions.c.available_at.desc(),
+                      versions.c.id.desc()),
+        ).label("group_rank"),
+    ).where(versions.c.version_rank == 1).subquery()
+    # Only group metadata is loaded before selection; excluded groups' fact rows and
+    # superseded revisions never enter the web request's identity map.
+    candidates = list(session.execute(select(
+        groups.c.source, groups.c.concept, groups.c.unit,
+        groups.c.period_end, groups.c.available_at,
+    ).where(groups.c.group_rank == 1)))
+    candidates.sort(key=lambda row: (
+        _metric_priority({"concept": row.concept}), -row.period_end.toordinal(),
+        -_utc(row.available_at).timestamp(), row.concept, row.source, row.unit,
+    ))
+    selected = []
+    covered = set()
+    for row in candidates:
+        category = _metric_priority({"concept": row.concept})
+        if category < 6 and category not in covered:
+            selected.append(row)
+            covered.add(category)
+    selected.extend(row for row in candidates if row not in selected)
+    keys = [(row.source, row.concept, row.unit) for row in selected[:SUMMARY_METRIC_LIMIT]]
+    if not keys:
+        return [], keys, len(candidates)
+    facts = list(session.scalars(select(fact).where(
+        fact.id.in_(select(versions.c.id).where(versions.c.version_rank == 1)),
+        tuple_(fact.source, fact.concept, fact.unit).in_(keys),
+    )))
+    return facts, keys, len(candidates)
+
+
+def _summary_surprise_inputs(
+    session: Session, security_id: int, current: datetime,
+) -> tuple[list[ResearchCalendarRevision], list[ResearchExpectation], list[str], int, int]:
+    calendar = ResearchCalendarRevision
+    latest = select(
+        calendar.event_key, calendar.event_type, calendar.status, calendar.scheduled_date,
+        calendar.available_at, calendar.observed_at,
+        calendar.details["epsActual"].label("eps_actual"),
+        calendar.details["revenueActual"].label("revenue_actual"),
+        func.json_type(calendar.details, "$.epsActual").label("eps_type"),
+        func.json_type(calendar.details, "$.revenueActual").label("revenue_type"),
+        func.row_number().over(
+            partition_by=calendar.event_key, order_by=calendar.revision.desc(),
+        ).label("revision_rank"),
+    ).where(
+        calendar.security_id == security_id, calendar.observed_at <= current,
+        calendar.available_at <= current,
+    ).subquery()
+    candidates = list(session.execute(select(
+        latest.c.event_key, latest.c.eps_actual, latest.c.revenue_actual,
+        latest.c.eps_type, latest.c.revenue_type,
+    ).where(
+        latest.c.revision_rank == 1, latest.c.event_type == "earnings",
+        latest.c.status != "cancelled",
+    ).order_by(
+        latest.c.scheduled_date.desc(), latest.c.available_at.desc(),
+        latest.c.observed_at.desc(), latest.c.event_key,
+    )))
+    # SQLite projects JSON booleans as 0/1; retain their type so summary counts
+    # follow the same numeric validation as the full JSON calculation.
+    actual_counts = [(row, sum(
+        kind not in {"true", "false"} and _number(value) is not None
+        for value, kind in ((row.eps_actual, row.eps_type),
+                            (row.revenue_actual, row.revenue_type))
+    )) for row in candidates]
+    reported = [(row, count) for row, count in actual_counts if count]
+    keys = [row.event_key for row, _count in reported[:SUMMARY_EVENT_LIMIT]]
+    total_surprises = sum(count for _row, count in reported)
+    if not keys:
+        return [], [], keys, len(reported), total_surprises
+    calendars = list(session.scalars(select(calendar).where(
+        calendar.security_id == security_id, calendar.event_key.in_(keys),
+        calendar.observed_at <= current, calendar.available_at <= current,
+    )))
+    expectations = list(session.scalars(select(ResearchExpectation).where(
+        ResearchExpectation.security_id == security_id, ResearchExpectation.event_key.in_(keys),
+        ResearchExpectation.observed_at <= current, ResearchExpectation.available_at <= current,
+    )))
+    return calendars, expectations, keys, len(reported), total_surprises
+
+
 def get_financial_research(
     session: Session,
     security_id: int,
     now: datetime | None = None,
+    *,
+    summary: bool = False,
 ) -> dict[str, Any]:
     security = session.get(Security, security_id)
     if security is None:
@@ -357,47 +467,71 @@ def get_financial_research(
     if current.tzinfo is None or current.utcoffset() is None:
         raise ValueError("查询时间必须包含时区")
     current = current.astimezone(UTC)
-    facts = list(
-        session.scalars(
-            select(ResearchFinancialFact).where(
-                ResearchFinancialFact.security_id == security_id,
-                ResearchFinancialFact.observed_at <= current,
-                ResearchFinancialFact.available_at <= current,
-                ResearchFinancialFact.period_end <= current.date(),
-            )
-        ).all()
-    )
-    calendars = list(
-        session.scalars(
-            select(ResearchCalendarRevision).where(
-                ResearchCalendarRevision.security_id == security_id,
-                ResearchCalendarRevision.observed_at <= current,
-                ResearchCalendarRevision.available_at <= current,
-            )
-        ).all()
-    )
-    expectations = list(
-        session.scalars(
-            select(ResearchExpectation).where(
-                ResearchExpectation.security_id == security_id,
-                ResearchExpectation.observed_at <= current,
-                ResearchExpectation.available_at <= current,
-            )
-        ).all()
-    )
+    if summary:
+        facts, metric_keys, metric_count = _summary_fact_inputs(session, security_id, current)
+        calendars, expectations, event_keys, event_count, surprise_count = _summary_surprise_inputs(
+            session, security_id, current,
+        )
+    else:
+        facts = list(session.scalars(select(ResearchFinancialFact).where(
+            ResearchFinancialFact.security_id == security_id,
+            ResearchFinancialFact.observed_at <= current,
+            ResearchFinancialFact.available_at <= current,
+            ResearchFinancialFact.period_end <= current.date(),
+        )))
+        calendars = list(session.scalars(select(ResearchCalendarRevision).where(
+            ResearchCalendarRevision.security_id == security_id,
+            ResearchCalendarRevision.observed_at <= current,
+            ResearchCalendarRevision.available_at <= current,
+        )))
+        expectations = list(session.scalars(select(ResearchExpectation).where(
+            ResearchExpectation.security_id == security_id,
+            ResearchExpectation.observed_at <= current,
+            ResearchExpectation.available_at <= current,
+        )))
     metrics = _financial_metrics(facts)
     surprises = _surprises(calendars, expectations)
+    metadata: dict[str, Any] = {}
+    if summary:
+        metric_order = {key: index for index, key in enumerate(metric_keys)}
+        metrics.sort(key=lambda row: metric_order[(row["source"], row["concept"], row["unit"])])
+        event_order = {key: index for index, key in enumerate(event_keys)}
+        surprises.sort(key=lambda row: (event_order[row["event_key"]], row["metric"]))
+        surprises = surprises[:SUMMARY_SURPRISE_LIMIT]
+        metadata = {
+            "summary": True,
+            "counts": {
+                "metrics": metric_count, "metrics_shown": len(metrics),
+                "surprise_events": event_count, "surprise_events_shown": len(event_keys),
+                "surprises": surprise_count, "surprises_shown": len(surprises),
+            },
+            "truncated": {
+                "metrics": metric_count > len(metrics),
+                "surprises": surprise_count > len(surprises),
+            },
+            "limits": {"metrics": SUMMARY_METRIC_LIMIT, "surprises": SUMMARY_SURPRISE_LIMIT,
+                       "surprise_events": SUMMARY_EVENT_LIMIT},
+        }
     gaps = []
     if not metrics:
         gaps.append("暂无当时可见的财务事实")
     if not any(item["ttm"]["status"] == "available" for item in metrics):
-        gaps.append("缺少满足期间连续性与指标可加性的 TTM 输入")
+        gaps.append(
+            "当前摘要未包含满足期间连续性与指标可加性的 TTM 输入；可查看完整财务资料"
+            if summary and metadata["truncated"]["metrics"]
+            else "缺少满足期间连续性与指标可加性的 TTM 输入"
+        )
     if not any(item["status"] == "available" for item in surprises):
-        gaps.append("暂无同期间、同单位且发布前存档的可比预期")
+        gaps.append(
+            "当前摘要暂无可比预期；可查看完整预期差资料"
+            if summary and metadata["truncated"]["surprises"]
+            else "暂无同期间、同单位且发布前存档的可比预期"
+        )
     return {
         "security_id": security_id,
         "as_of": current.isoformat(),
         "metrics": metrics,
         "surprises": surprises,
         "gaps": gaps,
+        **metadata,
     }

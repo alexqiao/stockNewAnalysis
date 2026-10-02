@@ -548,7 +548,9 @@ def get_calibration(request: Request) -> dict[str, Any]:
 
 
 @router.get("/api/v1/research/securities/{security_id}")
-def research_detail(security_id: int, request: Request) -> dict[str, Any]:
+def research_detail(
+    security_id: int, request: Request, summary: bool = False,
+) -> dict[str, Any]:
     from .services.financial_research import get_financial_research
     from .services.market_research import get_market_research
     from .services.research_data import get_research_data
@@ -586,13 +588,13 @@ def research_detail(security_id: int, request: Request) -> dict[str, Any]:
                       EventSecurityImpact.security_id == security_id,
                   ))).distinct().order_by(Event.id.desc(), Article.id.desc()).limit(100))
             ],
-            "data": get_research_data(session, security_id),
+            "data": get_research_data(session, security_id, summary=summary),
             "market": get_market_research(session, security_id),
             "risk_inputs": get_risk_inputs(session, security_id),
             "risk": build_risk_plan(session, security_id),
             "refresh_schedule": refresh_schedule,
             "claims": claim_page(session, security_id)["items"],
-            "financial_analysis": get_financial_research(session, security_id),
+            "financial_analysis": get_financial_research(session, security_id, summary=summary),
             "macro_vintages": [
                 _row_dict(row)
                 for row in session.scalars(
@@ -601,7 +603,29 @@ def research_detail(security_id: int, request: Request) -> dict[str, Any]:
                     .limit(24)
                 )
             ],
-        }
+    }
+
+
+@router.get("/api/v1/research/securities/{security_id}/records")
+def get_research_records(
+    security_id: int, request: Request,
+    kind: Literal[
+        "financial_facts", "disclosures", "calendar_revisions", "calendar", "expectations",
+    ],
+    limit: int = Query(20, ge=1, le=100), before_id: int | None = Query(None, gt=0),
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    from .services.research_data import research_record_page
+
+    with _session(request) as session:
+        try:
+            return research_record_page(
+                session, security_id, kind, limit=limit, before_id=before_id, now=as_of,
+            )
+        except (ValueError, LookupError) as exc:
+            if session.get(Security, security_id) is None:
+                raise HTTPException(404, "证券不存在") from exc
+            raise _http_error(exc) from exc
 
 
 @router.get("/research", response_class=HTMLResponse)
@@ -621,7 +645,7 @@ def research_page(
             )
         ]
     chosen = security_id or (securities[0]["id"] if securities else None)
-    detail = research_detail(chosen, request) if chosen else None
+    detail = research_detail(chosen, request, summary=True) if chosen else None
     page = get_claim_page(request, chosen if claims_scope == "security" else None,
                           limit=20, before_id=before_id, status=claim_status or None)
     pagination: dict[str, str] = {"claims_scope": claims_scope}

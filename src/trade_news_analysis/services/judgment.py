@@ -8,7 +8,8 @@ from math import isfinite
 from typing import Any
 
 from .action_plan import build_action_plan
-from .scoring import trading_sessions_since
+from .market_research import quote_session_age
+from .scoring import FRESHNESS_RULE_VERSION, trading_sessions_since
 
 ACTION_POLICY_VERSION = "2026-09-16.v2"
 MIN_ACTION_CONFIDENCE = 0.5
@@ -199,13 +200,29 @@ def _freshness_issue(value: Any, now: datetime, maximum: int, label: str) -> str
     return None
 
 
+def _signal_freshness_issue(signal: Mapping[str, Any], now: datetime) -> str | None:
+    components = signal.get("components") or {}
+    if components.get("freshness_rule_version") != FRESHNESS_RULE_VERSION:
+        return _freshness_issue(signal.get("as_of"), now, SIGNAL_MAX_AGE_WORKDAYS, "新闻信号")
+    timestamp = _timestamp(signal.get("as_of"))
+    if timestamp is None:
+        return "新闻信号时间缺失，需刷新或重新确认"
+    if timestamp > now + timedelta(minutes=5):
+        return "新闻信号时间异常，需核对后刷新"
+    age = quote_session_age(str(components.get("market") or ""), min(timestamp, now), now)
+    if age is None:
+        return "交易日历不可用，无法确认新闻信号时效"
+    if age > SIGNAL_MAX_AGE_WORKDAYS:
+        return f"新闻信号已超过 {SIGNAL_MAX_AGE_WORKDAYS} 个已收盘交易日，需更新"
+    return None
+
+
 def _signal_blockers(signal: Mapping[str, Any] | None, now: datetime) -> list[str]:
     if signal is None:
         return ["尚无新闻信号，需补充有效事件证据"]
-    blockers = []
-    freshness = _freshness_issue(
-        signal.get("as_of"), now, SIGNAL_MAX_AGE_WORKDAYS, "新闻信号"
-    )
+    blockers: list[str] = []
+    blockers.extend((signal.get("components") or {}).get("freshness_blockers") or [])
+    freshness = _signal_freshness_issue(signal, now)
     if freshness:
         blockers.append(freshness)
     if not signal.get("evidence_event_ids"):
@@ -293,9 +310,7 @@ def _pending_action_explanation(
         return "等待可验证催化", (
             "当前没有可用的个股新闻信号，需补充与公司收入、成本或风险直接相关的事件证据。"
         )
-    signal_freshness = _freshness_issue(
-        signal.get("as_of"), now, SIGNAL_MAX_AGE_WORKDAYS, "新闻信号"
-    )
+    signal_freshness = _signal_freshness_issue(signal, now)
     if signal_freshness:
         return "补当前事件依据", (
             f"{signal_freshness}。重新采集并计算当前事件影响后，再判断原有方向是否仍成立。"
@@ -451,7 +466,11 @@ def _build_action(
             "PE 年度情景区间不作为所选新闻周期的止损价，具体风险预算需单独确认",
         ],
         "policy_version": ACTION_POLICY_VERSION,
-        "policy_note": ACTION_POLICY_NOTE,
+        "policy_note": (
+            ACTION_POLICY_NOTE.replace("信号最多 1 个工作日", "信号最多 1 个已收盘交易日")
+            if ((signal or {}).get("components") or {}).get("freshness_rule_version")
+            == FRESHNESS_RULE_VERSION else ACTION_POLICY_NOTE
+        ),
         "as_of": now,
         "plan": build_action_plan(
             action, signal, event_checks, social_context, horizon=horizon, now=now

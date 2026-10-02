@@ -1,5 +1,46 @@
 # 项目优化计划
 
+## 2026-10-02 复检优化实施
+
+本轮修复复检发现的提交间隙、未知成交量、漏日窗口、财务恢复旧值及首次 PE 刷新写锁问题，
+并完成请求恢复、交易日衰减和研究摘要分页。继续使用本地单用户、单 worker、SQLite；
+评分权重和半衰期不变，普通行情更新不调用模型，持仓沿用上次成功快照。
+
+最终验收：`CI_REQUIRE_BROWSER=1` 下 **1157 项离线测试通过，无跳过**，较复检基线新增101项。
+2项联网用例按范围未运行；Ruff、Mypy（66个源文件）和 `git diff --check` 全部通过。
+43条告警为依赖弃用提示，远程 CI 未触发。
+
+| 批次 | 已完成 | 新增回归重点 |
+| --- | --- | --- |
+| 结果正确性 | 先取得版本写锁再读取最终输入；未知成交量阻断验证；按交易所核验各窗口；财务与同出处最新观察比较并追加修订 | 首次提交间隙插入事实、缺列/空值/负成交量、明确零成交停牌、股票/基准漏日、A→B→A、连续重复 |
+| 运行与交互 | PE 来源抓取在事务外；写请求复用超时；搜索取消和序号保护；缓存返回时恢复单个轮询 | 网络等待时独立连接保存、超时控件与草稿恢复、已提交但响应丢失不自动重提、搜索乱序、BFCache 返回 |
+| 时效与加载 | 评分按所属交易所已完成收盘计龄；研究网页使用有界摘要，五类历史按需分页 | 长假、半日市、收盘边界、时区、日历范围不足、旧记录不可变、规则分组、千条历史首屏上限、分页重试和草稿保留 |
+
+新规则为 `exchange-close-sessions-v1`、`market-observations-v3`、`strict-sessions-v4` 和
+`dated-history-v2`。衰减版本进入快照去重、行动输入和验证分组；缺失版本的历史快照按
+`weekday-sessions-v1` 单独统计。旧快照与结果不改写，明确停牌不延长事件期限；日历未知时阻断。
+行情继续显示最新有效报价，缺失日期、未知成交量日期、明确停牌日期与基准缺失分别保存。
+信号待验证原因沿用单轮计数与日志报告；行动待验证状态继续持久化，没有新增信号状态表。
+
+研究网页事实最多24条、披露12条、预期20条、当前日历20条；关键财务类别优先，选中指标保留
+计算 TTM 所需的完整期间，预期差保留首次实际值可见边界。四类资料各1000条的合成回归中，
+摘要响应小于100 KB、网页 HTML 小于150 KB。摘要切片之外的公司事件仍计入覆盖判断。
+`GET /api/v1/research/securities/{id}?summary=true` 返回摘要；原接口默认保持完整资料。
+新增 `/records` 读取事实、披露、日历修订、预期和当前日历，默认20条、上限100条，
+使用固定 `as_of` 和 `next_cursor` 分页。分析与审计继续读取完整资料。
+
+无需新增迁移，迁移头仍为 `e83f20a7b691`。本轮未读取业务数据库、调用真实来源、升级数据库
+或重启服务。SEC 同一次响应中同身份的冲突值沿用原去重和读取规则，不推断其先后顺序。
+
+主要改动文件（均位于 `src/trade_news_analysis/`，测试位于 `tests/`）：
+
+- 提交与修订：`services/analysis.py`、`services/research_refresh.py`；`test_analysis_versions.py`、`test_financial_fact_observations.py`。
+- 行情与验证：`services/validation_history.py`、`services/evaluation.py`、`services/market_research.py`、`services/action_evaluation.py`；对应验证、行情、风险、API、队列回归。
+- 运行与页面：`api.py`；`static/holdings.js`、`poller.js`；首页、自选、X 帖子及基础模板；`test_api.py`、`test_watchlist_browser.py`、`test_interaction_recovery_browser.py`。
+- 时效与统计：`services/scoring.py`、`services/judgment.py`、`services/action_plan.py`、`services/metrics.py`；指标模板；`test_freshness_sessions.py`、`test_scoring.py`、`test_judgment.py`、`test_metrics.py`、`test_workflow_templates.py`。
+- 研究摘要：`research_api.py`、`services/research_data.py`、`services/financial_research.py`、`static/research.js`、研究模板；`test_research_record_pages.py`、`test_financial_research.py`、`test_research_browser.py`。
+- 说明：`README.md`、本文件、`BUSINESS_ROADMAP.md`、`handoff.md`。工作区原有 `.DS_Store` 与 `peAnalysis.xlsx` 不纳入本轮提交。
+
 ## 2026-10-01 均衡优化实施
 
 本轮继续使用本地单用户、单 worker。新增事实或反证只使已有分析失效，用户核对后点击重评；
@@ -100,7 +141,7 @@ CI 配置已加入仓库，本轮未在远程触发工作流。
 
 ## 2026-09-17 完整方案实施结果
 
-**以下为历史实施记录，测试数量和数据库升级状态仅对应当时；当前代码及升级要求以上面的 10 月 1 日记录为准。**
+**以下为历史实施记录，测试数量和数据库升级状态仅对应当时；当前代码及升级要求以上面的最新记录为准。**
 
 原方案 A–D 的功能已落地，默认 5 个交易日并列显示 1/20 日。完整能力、实际覆盖和来源依据见 [业务路线图](BUSINESS_ROADMAP.md)。
 

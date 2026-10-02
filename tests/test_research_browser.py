@@ -3,8 +3,9 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -35,6 +36,7 @@ def research_browser(
         "mode": "pending", "pending": [], "saves": 0, "errors": [], "claim": claim,
         "security_id": decision_security[0], "refresh_mode": "success", "refreshes": [],
         "run_pending": [], "run_polls": 0, "run_mode": "pending", "history_reads": 0,
+        "records_mode": "success", "records_reads": [], "records_pending": [],
     }
 
     def route_request(route: Any) -> None:
@@ -42,6 +44,32 @@ def research_browser(
         url = urlsplit(request.url)
         if url.hostname != "research.test":
             route.abort()
+            return
+        if url.path.endswith("/records"):
+            params = {key: values[0] for key, values in parse_qs(url.query).items()}
+            state["records_reads"].append(params)
+            older = "before_id" in params
+            record = {
+                "id": 1 if older else 2, "security_id": decision_security[0],
+                "title": "Older record" if older else '<img src=x onerror="window.injected=true">',
+                "concept": "Revenue", "value": 100, "unit": "USD", "period_end": "2026-09-30",
+                "source": "fixture", "source_url": "https://example.test/report" if older else
+                    "javascript:window.injected=true",
+                "event_key": "record-1" if older else "record-2", "revision": 1,
+                "scheduled_date": "2026-10-03", "timezone": "America/New_York",
+                "time_precision": "date", "status": "confirmed", "metric": "revenue",
+                "financial_period": "2026Q3", "is_pre_release": True,
+            }
+            result = {"items": [record], "next_cursor": None if older else 2,
+                      "total": 2, "as_of": params["as_of"]}
+            if state["records_mode"] == "pending":
+                state["records_pending"].append((route, result))
+            elif state["records_mode"] == "network":
+                route.abort()
+            elif state["records_mode"] == "server":
+                route.fulfill(status=503, content_type="text/html", body="Unavailable")
+            else:
+                route.fulfill(json=result)
             return
         if url.path.endswith("/daily-bars"):
             route.fulfill(json={"bars": [], "available_adjustments": [], "sync_status": "failed",
@@ -252,3 +280,114 @@ def test_request_timeout_is_visible_and_does_not_erase_recovery_id(
     }""")
     assert '请求超时' in result
     assert page.evaluate("RunPoller.restore('pending-run')") == 777
+
+
+@pytest.mark.parametrize("kind", [
+    "financial_facts", "disclosures", "calendar_revisions", "expectations", "calendar",
+])
+def test_research_records_are_lazy_paged_and_keep_fixed_as_of(
+    research_browser: tuple[Any, dict[str, Any]], kind: str,
+) -> None:
+    from playwright.sync_api import expect
+
+    page, state = research_browser
+    page.goto("http://research.test/research")
+    assert state["records_reads"] == []
+    details = page.locator(f'[data-research-records="{kind}"]')
+    as_of = details.get_attribute("data-records-as-of")
+    details.locator("summary").click()
+    expect(details.locator("[data-records-count]")).to_have_text("已读取 1 / 2 条")
+    assert state["records_reads"] == [{"kind": kind, "limit": "20", "as_of": as_of}]
+    assert details.locator("img, script").count() == 0
+    assert details.locator("[data-records-list] a").count() == 0
+    details.locator("[data-records-more]").click()
+    expect(details.locator("[data-records-count]")).to_have_text("已读取 2 / 2 条")
+    assert state["records_reads"][1] == {
+        "kind": kind, "limit": "20", "as_of": as_of, "before_id": "2",
+    }
+    expect(details.locator("[data-records-more]")).to_be_hidden()
+    assert details.locator("[data-records-list] article").count() == 2
+    assert details.locator("[data-records-list] a").get_attribute("href") == (
+        "https://example.test/report"
+    )
+    details.locator("summary").click()
+    details.locator("summary").click()
+    assert len(state["records_reads"]) == 2
+
+
+@pytest.mark.parametrize("failure", ["network", "server"])
+def test_research_records_failure_preserves_page_and_retry_cursor(
+    research_browser: tuple[Any, dict[str, Any]], failure: str,
+) -> None:
+    from playwright.sync_api import expect
+
+    page, state = research_browser
+    page.goto("http://research.test/research")
+    draft = page.locator('[name="risk_budget_pct"]')
+    draft.fill("0.031")
+    details = page.locator('[data-research-records="disclosures"]')
+    details.locator("summary").click()
+    expect(details.locator("[data-records-count]")).to_have_text("已读取 1 / 2 条")
+    initial_text = details.locator("[data-records-list]").inner_text()
+    state["records_mode"] = failure
+    details.locator("[data-records-more]").click()
+    expect(details.locator("[data-records-status]")).to_contain_text("已读取的记录保留")
+    expect(details.locator("[data-records-more]")).to_have_text("重试读取")
+    assert details.locator("[data-records-list]").inner_text() == initial_text
+    expect(draft).to_have_value("0.031")
+    state["records_mode"] = "success"
+    details.locator("[data-records-more]").click()
+    expect(details.locator("[data-records-count]")).to_have_text("已读取 2 / 2 条")
+    assert state["records_reads"][1] == state["records_reads"][2]
+    expect(draft).to_have_value("0.031")
+
+
+def test_research_records_pending_load_blocks_duplicate_and_keeps_calendar_draft(
+    research_browser: tuple[Any, dict[str, Any]],
+) -> None:
+    from playwright.sync_api import expect
+
+    page, state = research_browser
+    page.goto("http://research.test/research")
+    form = page.locator('#expectations .research-form')
+    page.locator('#expectations details:has(.research-form) summary').click()
+    form.evaluate("""form => {
+      const select = form.elements.namedItem('event_key');
+      select.add(new Option('Draft event', 'draft-event')); select.value = 'draft-event';
+    }""")
+    form.locator('[name="metric"]').fill("User draft")
+    state["records_mode"] = "pending"
+    details = page.locator('[data-research-records="calendar"]')
+    details.locator("summary").click()
+    expect(details.locator("[data-records-status]")).to_have_text("正在读取资料…")
+    details.evaluate("""details => {
+      details.querySelector('[data-records-more]').click();
+      details.dispatchEvent(new Event('toggle'));
+    }""")
+    assert len(state["records_reads"]) == 1
+    route, result = state["records_pending"].pop()
+    route.fulfill(json=result)
+    expect(details.locator("[data-records-count]")).to_have_text("已读取 1 / 2 条")
+    expect(form.locator('[name="event_key"]')).to_have_value("draft-event")
+    expect(form.locator('[name="metric"]')).to_have_value("User draft")
+    assert form.locator('[name="event_key"] option[value="record-2"]').count() == 1
+    assert page.locator('#company-calendar-keys option[value="record-2"]').count() == 1
+
+
+def test_calibration_shows_friendly_freshness_and_evaluation_versions(
+    research_browser: tuple[Any, dict[str, Any]],
+) -> None:
+    from playwright.sync_api import expect
+
+    page, _state = research_browser
+    page.set_content('''<div id="calibration-content"></div>
+      <script type="application/json" id="calibration-data">{"groups":[
+        {"freshness_rule_version":"exchange-close-sessions-v1",
+         "evaluation_version":"dated-history-v2"},
+        {"freshness_rule_version":"weekday-sessions-v1"}
+      ]}</script>''')
+    script = Path(__file__).parents[1] / "src/trade_news_analysis/static/research.js"
+    page.add_script_tag(content=script.read_text())
+    expect(page.locator("#calibration-content")).to_contain_text("新鲜度规则：交易所收盘时效 v1")
+    expect(page.locator("#calibration-content")).to_contain_text("新鲜度规则：历史工作日时效 v1")
+    expect(page.locator("#calibration-content")).to_contain_text("评估口径：实际历史窗口 v2")

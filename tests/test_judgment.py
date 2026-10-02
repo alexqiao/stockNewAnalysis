@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from trade_news_analysis.services.judgment import build_watchlist_judgment
+from trade_news_analysis.services.scoring import FRESHNESS_RULE_VERSION
 
 
 def signal(
@@ -129,6 +130,68 @@ def fresh_pe(valuation_status: str = "below_range", **changes: Any) -> dict[str,
     )
     value.update(changes)
     return value
+
+
+@pytest.mark.parametrize("exchange_rule", [False, True])
+@pytest.mark.parametrize("valuation_ready", [False, True])
+def test_holiday_signal_age_and_pending_explanation_use_the_recorded_rule(
+    exchange_rule: bool, valuation_ready: bool,
+) -> None:
+    now = datetime(2026, 10, 6, 8, tzinfo=UTC)
+    current = fresh_signal(as_of=datetime(2026, 9, 30, 8, tzinfo=UTC))
+    if exchange_rule:
+        current["components"].update(freshness_rule_version=FRESHNESS_RULE_VERSION, market="A")
+    pe = fresh_pe(price_as_of=now)
+    if not valuation_ready:
+        pe.update(status="needs_input", valuation_status="unavailable")
+    action = build_watchlist_judgment(
+        current, pe, holding_status="flat", now=now,
+    )["action"]
+    if exchange_rule:
+        assert not any("新闻信号已超过" in blocker for blocker in action["blockers"])
+        assert action["code"] == ("buy_candidate" if valuation_ready else "wait")
+        if not valuation_ready:
+            assert action["label"] == "补合适估值依据"
+        assert "信号最多 1 个已收盘交易日" in action["policy_note"]
+    else:
+        assert "新闻信号已超过 1 个工作日，需刷新" in action["blockers"]
+        assert action["code"] == "wait"
+        assert action["label"] == "补当前事件依据"
+
+
+@pytest.mark.parametrize("market", [None, "UNKNOWN", "US"])
+def test_exchange_signal_with_unknown_calendar_blocks_action_and_explanation(
+    market: str | None,
+) -> None:
+    now = datetime(1900, 1, 2, tzinfo=UTC) if market == "US" else NOW
+    current = fresh_signal(as_of=now, components={
+        "freshness_rule_version": FRESHNESS_RULE_VERSION, "market": market,
+    })
+    action = build_watchlist_judgment(
+        current, fresh_pe(price_as_of=now), holding_status="flat", now=now,
+    )["action"]
+    assert action["code"] == "wait"
+    assert "交易日历不可用，无法确认新闻信号时效" in action["blockers"]
+    assert "交易日历不可用" in action["reason"]
+
+
+def test_exchange_signal_expires_after_actual_completed_sessions() -> None:
+    now = datetime(2026, 10, 9, 8, tzinfo=UTC)
+    current = fresh_signal(as_of=datetime(2026, 9, 30, 8, tzinfo=UTC))
+    current["components"].update(freshness_rule_version=FRESHNESS_RULE_VERSION, market="A")
+    action = build_watchlist_judgment(
+        current, fresh_pe(price_as_of=now), holding_status="flat", now=now,
+    )["action"]
+    assert action["code"] == "wait"
+    assert "新闻信号已超过 1 个已收盘交易日，需更新" in action["blockers"]
+
+
+def test_legacy_signal_with_null_components_preserves_its_action_and_policy() -> None:
+    action = build_watchlist_judgment(
+        fresh_signal(components=None), fresh_pe(), holding_status="flat", now=NOW,
+    )["action"]
+    assert action["code"] == "buy_candidate"
+    assert "信号最多 1 个工作日" in action["policy_note"]
 
 
 @pytest.mark.parametrize(

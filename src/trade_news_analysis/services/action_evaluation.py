@@ -19,7 +19,7 @@ from ..risk_models import ActionDecisionSnapshot, ActionEvaluationResult, Action
 from .history_repository import HistoryRepository
 from .market_research import adjusted_window_valid, calendar_for_market, closed_bars, number, utc
 from .providers import MarketDataProvider, build_market_data_provider
-from .scoring import evidence_rule_version
+from .scoring import LEGACY_FRESHNESS_RULE_VERSION, evidence_rule_version, freshness_rule_version
 from .validation_history import read_validation_history
 
 RECORDING_VERSION = "execution-actions-v2"
@@ -94,12 +94,14 @@ def record_action_snapshot(
     risk = risk_plan or {}
     evidence_ids = sorted((signal or {}).get("evidence_event_ids") or [])
     evidence_version = evidence_rule_version((signal or {}).get("components"))
+    freshness_version = freshness_rule_version((signal or {}).get("components"))
     identity = {
         "security_id": security_id,
         "horizon": horizon,
         "policy_version": policy,
         "recording_version": RECORDING_VERSION,
         "evidence_rule_version": evidence_version,
+        "freshness_rule_version": freshness_version,
         "action_code": action_code,
         "candidate": candidate,
         "execution_ready": ready,
@@ -122,6 +124,7 @@ def record_action_snapshot(
         {
             "recording_version": RECORDING_VERSION,
             "evidence_rule_version": evidence_version,
+            "freshness_rule_version": freshness_version,
             "judgment": judgment,
             "signal": signal,
             "market_research": market,
@@ -506,7 +509,7 @@ def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any
     if min_samples < 2:
         raise ValueError("最少样本门槛不能小于 2")
     grouped: dict[
-        tuple[str, int, str, bool, str, str, str, str, str],
+        tuple[str, int, str, bool, str, str, str, str, str, str],
         list[tuple[ActionDecisionSnapshot, ActionEvaluationResult]],
     ] = defaultdict(list)
     for snapshot, outcome in session.execute(
@@ -526,6 +529,7 @@ def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any
             str(outcome.payload.get("evaluation_version") or "legacy-v1"),
             snapshot.action_code,
             str(snapshot.inputs.get("evidence_rule_version") or "legacy-v1"),
+            str(snapshot.inputs.get("freshness_rule_version") or LEGACY_FRESHNESS_RULE_VERSION),
         )
         grouped[key].append((snapshot, outcome))
     groups = []
@@ -595,6 +599,7 @@ def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any
                 "evaluation_version": key[6],
                 "action_code": key[7],
                 "evidence_rule_version": key[8],
+                "freshness_rule_version": key[9],
                 "record_count": len(records),
                 "independent_sample_count": n,
                 "duplicates_excluded": len(records) - len(samples),
@@ -645,6 +650,9 @@ def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any
             "action_code": snapshot.action_code, "recorded_at": snapshot.as_of,
             "evidence_rule_version": str(
                 snapshot.inputs.get("evidence_rule_version") or "legacy-v1"
+            ),
+            "freshness_rule_version": str(
+                snapshot.inputs.get("freshness_rule_version") or LEGACY_FRESHNESS_RULE_VERSION
             ),
             "status": state.status if state else "unassessed",
             "reason": state.reason if state else VALIDATION_LABELS["unassessed"],

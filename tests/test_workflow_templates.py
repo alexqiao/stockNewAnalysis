@@ -104,7 +104,13 @@ def test_metrics_page_displays_every_evidence_rule_without_hiding_mixed_history(
     version = metrics["evaluation_version"]
     groups = metrics["by_evaluation_version"][version]["by_evidence_rule_version"]
     mixed = "mixed:legacy-v1+original-sources-v2"
-    groups[mixed] = {**groups["legacy-v1"], "sample_size": 77}
+    groups[mixed] = {
+        **groups["legacy-v1"], "sample_size": 77,
+        "by_freshness_rule_version": {
+            key: {**group, "sample_size": 77}
+            for key, group in groups["legacy-v1"]["by_freshness_rule_version"].items()
+        },
+    }
     environment = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=select_autoescape())
     html = environment.get_template("metrics.html").render(
         metrics=metrics, url_for=lambda _name, *, path: "/static" + path,

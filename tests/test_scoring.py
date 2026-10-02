@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from trade_news_analysis.models import Event, EventSecurityImpact, Security, SecuritySignalSnapshot
 from trade_news_analysis.services.evidence import EVIDENCE_RULE_VERSION
 from trade_news_analysis.services.scoring import (
+    FRESHNESS_RULE_VERSION,
     aggregate_security,
     calculate_opportunity_score,
     evidence_quality,
@@ -235,6 +236,8 @@ def test_rebuild_clears_invalidated_evidence_once(
         assert snapshot.components == {
             "research_score": 0, "decision_score": 0, "events": [],
             "evidence_rule_version": EVIDENCE_RULE_VERSION,
+            "freshness_rule_version": FRESHNESS_RULE_VERSION,
+            "market": "US", "freshness_status": "ready", "freshness_blockers": [],
         }
     assert rebuild_signal_snapshots(session, now + timedelta(minutes=20)) == []
     assert len(list(session.scalars(select(SecuritySignalSnapshot)))) == 6
@@ -254,7 +257,9 @@ def test_rebuild_ignores_later_inserted_older_snapshots(session: Session) -> Non
             horizon=5,
             as_of=now,
             components={"research_score": 0, "decision_score": 0, "events": [],
-                        "evidence_rule_version": EVIDENCE_RULE_VERSION},
+                        "evidence_rule_version": EVIDENCE_RULE_VERSION,
+                        "freshness_rule_version": FRESHNESS_RULE_VERSION,
+                        "market": "US", "freshness_status": "ready", "freshness_blockers": []},
         )
     )
     session.flush()

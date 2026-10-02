@@ -15,7 +15,12 @@ from ..models import Security, SecuritySignalSnapshot, SignalOutcome
 from .evaluation import EVALUATION_VERSION
 from .evidence import EVIDENCE_RULE_VERSION
 from .normalization import ensure_aware
-from .scoring import evidence_rule_version
+from .scoring import (
+    FRESHNESS_RULE_VERSION,
+    LEGACY_FRESHNESS_RULE_VERSION,
+    evidence_rule_version,
+    freshness_rule_version,
+)
 
 MetricRow = tuple[SignalOutcome, SecuritySignalSnapshot, Security]
 
@@ -209,11 +214,25 @@ def build_metrics(
         rule_rows: dict[str, list[MetricRow]] = {"legacy-v1": [], EVIDENCE_RULE_VERSION: []}
         for row in rows:
             rule_rows.setdefault(evidence_rule_version(row[1].components), []).append(row)
-        by_rule = {
-            rule: {**_version_metrics(items, top_k), "evidence_rule_version": rule,
-                   "evaluation_version": version}
-            for rule, items in rule_rows.items()
-        }
+        by_rule = {}
+        primary_freshness = (
+            FRESHNESS_RULE_VERSION if version == EVALUATION_VERSION
+            else LEGACY_FRESHNESS_RULE_VERSION
+        )
+        for rule, items in rule_rows.items():
+            freshness_rows: dict[str, list[MetricRow]] = {
+                LEGACY_FRESHNESS_RULE_VERSION: [], FRESHNESS_RULE_VERSION: [],
+            }
+            for row in items:
+                freshness_rows.setdefault(freshness_rule_version(row[1].components), []).append(row)
+            by_freshness = {
+                freshness: {**_version_metrics(records, top_k), "evidence_rule_version": rule,
+                            "evaluation_version": version, "freshness_rule_version": freshness}
+                for freshness, records in freshness_rows.items()
+            }
+            by_rule[rule] = {
+                **by_freshness[primary_freshness], "by_freshness_rule_version": by_freshness,
+            }
         primary_rule = EVIDENCE_RULE_VERSION if version == EVALUATION_VERSION else "legacy-v1"
         grouped[version] = {**by_rule[primary_rule], "by_evidence_rule_version": by_rule}
     return {
