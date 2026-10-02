@@ -22,7 +22,7 @@ from .providers import MarketDataProvider, build_market_data_provider
 from .validation_history import read_validation_history
 
 DIRECTION_BAND_PCT = 0.5
-EVALUATION_VERSION = "strict-sessions-v3"
+EVALUATION_VERSION = "strict-sessions-v4"
 logger = logging.getLogger(__name__)
 
 
@@ -78,6 +78,8 @@ def _validation_window(
         return None
     if schedule.empty or snapshot.horizon < 1:
         return None
+    if "Volume" not in prices:
+        return None
     closed = schedule[schedule["close"] <= pd.Timestamp(now)]
     window: list[pd.Timestamp] = []
     for stamp in closed.index:
@@ -85,12 +87,11 @@ def _validation_window(
             # A missing bar is unknown history, never evidence of a suspension.
             return None
         row = prices.loc[stamp]
-        if "Volume" in prices:
-            volume = number(row["Volume"])
-            if volume is None or volume < 0:
-                return None
-            if volume == 0:
-                continue
+        volume = number(row["Volume"])
+        if volume is None or volume < 0:
+            return None
+        if volume == 0:
+            continue
         if stamp not in benchmark.index:
             return None
         values = [number(table.loc[stamp, field])
@@ -170,6 +171,9 @@ class OutcomeEvaluator:
                         continue
                     start = schedule.index[0].date()
                     prices = _normalized_frame(frame, security.timezone)
+                    if not prices.empty and "Volume" not in prices:
+                        pending["volume_unknown"] += 1
+                        continue
                     benchmark_security = repository.security(security.market, {
                         "A": "000300.SH", "HK": "^HSI", "US": "SPY",
                     }[security.market])

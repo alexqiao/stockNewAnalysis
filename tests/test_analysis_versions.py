@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from trade_news_analysis.config import Settings
 from trade_news_analysis.db import SessionFactory
 from trade_news_analysis.models import Article, EventArticle, EventSecurityImpact, Security
+from trade_news_analysis.research_data_models import ResearchFinancialFact
 from trade_news_analysis.services.analysis import EventAnalyzer
 from trade_news_analysis.services.analysis_context import (
     build_analysis_context,
@@ -175,6 +178,73 @@ def test_first_analysis_rechecks_material_inputs_before_commit(
     assert event.status == "stale"
     assert event.evidence_version == 1
     assert session.scalar(select(func.count()).select_from(EventSecurityImpact)) == 0
+
+
+def test_first_analysis_rechecks_fact_saved_immediately_before_version_claim(
+    session: Session, session_factory: SessionFactory, settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = add_pending_event(session)
+    security = session.scalar(select(Security).where(Security.symbol == "AAPL"))
+    assert security is not None
+    original_claim = EventAnalyzer._claim_version
+
+    def claim_after_fact_change(active: Session, pending: Any, version: int) -> bool:
+        now = datetime.now(UTC)
+        with session_factory() as writer:
+            writer.add(ResearchFinancialFact(
+                fingerprint="fact-before-claim", security_id=security.id, source="fixture",
+                source_url="https://example.com/fact", concept="us-gaap:Revenues",
+                value=123, unit="USD", period_start=date(2026, 1, 1),
+                period_end=date(2026, 3, 31), available_at=now - timedelta(days=1),
+                observed_at=now - timedelta(days=1),
+            ))
+            writer.flush()
+            assert reconcile_research_inputs(writer, [security.id]) == []
+            writer.commit()
+        return original_claim(active, pending, version)
+
+    monkeypatch.setattr(EventAnalyzer, "_claim_version", staticmethod(claim_after_fact_change))
+    EventAnalyzer(settings, completion=completion).analyze_event(session, event)
+    assert event.status == "stale"
+    assert session.scalar(select(func.count(EventSecurityImpact.id))) == 0
+
+
+def test_final_material_read_holds_write_lock_until_analysis_is_saved(
+    session: Session, session_factory: SessionFactory, settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = add_pending_event(session)
+    security = session.scalar(select(Security).where(Security.symbol == "AAPL"))
+    assert security is not None
+    blocked = False
+
+    def read_with_concurrent_writer(reader: Session, security_id: int) -> dict[str, Any]:
+        nonlocal blocked
+        if reader is not session:
+            with session_factory() as writer:
+                writer.execute(text("PRAGMA busy_timeout=0"))
+                writer.add(ResearchFinancialFact(
+                    fingerprint="fact-after-claim", security_id=security_id, source="fixture",
+                    source_url="https://example.com/fact", concept="us-gaap:Revenues",
+                    value=123, unit="USD", period_end=date(2026, 3, 31),
+                    available_at=datetime.now(UTC), observed_at=datetime.now(UTC),
+                ))
+                with pytest.raises(OperationalError, match="database is locked"):
+                    writer.flush()
+                blocked = True
+        return build_analysis_context(reader, security_id)
+
+    monkeypatch.setattr(
+        "trade_news_analysis.services.analysis.build_analysis_context", read_with_concurrent_writer,
+    )
+    EventAnalyzer(settings, completion=completion).analyze_event(session, event)
+    assert blocked and event.status == "complete"
+    impact = session.scalar(select(EventSecurityImpact))
+    assert impact is not None and impact.is_current
+    assert impact.research_inputs["material_hash"] == build_analysis_context(
+        session, security.id,
+    )["material_hash"]
 
 
 def test_context_preserves_metric_categories_and_orders_surprises_by_publication(

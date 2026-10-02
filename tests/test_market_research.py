@@ -443,3 +443,114 @@ def test_incompatible_industry_comparison_is_unknown(session: Session, change: s
         apple(session), market_frame(), now=NOW, benchmark_frame=benchmark
     )
     assert result["horizons"]["5"]["industry_excess_return_pct"] is None
+
+
+@pytest.mark.parametrize("position", [-1, -2, -6])
+def test_missing_stock_session_preserves_quote_but_blocks_affected_windows(
+    session: Session, position: int,
+) -> None:
+    prices = market_frame()
+    missing = prices.index[position].date().isoformat()
+    result = analyze_market_frame(apple(session), prices.drop(prices.index[position]), now=NOW)
+
+    assert result["status"] == "blocked"
+    assert result["missing_dates"] == [missing]
+    assert result["quote"]["price"] == 100
+    assert result["quote"]["valid"] is True
+    five = result["horizons"]["5"]
+    assert five["start_date"] == prices.index[-6].date().isoformat()
+    assert five["end_date"] == prices.index[-1].date().isoformat()
+    assert five["status"] == "blocked"
+    assert five["missing_dates"] == [missing]
+    assert five["absolute_return_pct"] is None
+    assert result["annualized_volatility_20_pct"] is None
+    assert result["liquidity"]["average_volume_20"] is None
+    assert result["liquidity"]["sizing_volume_ready"] is False
+    if position == -6:
+        assert result["horizons"]["1"]["status"] == "ready"
+
+
+def test_confirmed_suspension_extends_observations_without_inventing_missing_history(
+    session: Session,
+) -> None:
+    prices = market_frame()
+    suspended = prices.index[-3].date().isoformat()
+    prices.loc[prices.index[-3], "Volume"] = 0
+    prices.loc[prices.index[-3], "Open"] = float("nan")
+    benchmark = market_frame().drop(prices.index[-3])
+
+    result = analyze_market_frame(apple(session), prices, now=NOW, benchmark_frame=benchmark)
+
+    assert result["status"] == "ready"
+    assert result["missing_dates"] == []
+    five = result["horizons"]["5"]
+    assert five["status"] == "ready"
+    assert five["suspension_dates"] == [suspended]
+    assert five["start_date"] == prices.index[-7].date().isoformat()
+    assert five["industry_excess_return_pct"] == 0
+    assert five["benchmark_missing_dates"] == []
+    assert result["liquidity"]["sizing_volume_ready"] is True
+
+
+@pytest.mark.parametrize("problem", ["column", "cell", "negative"])
+def test_unknown_stock_volume_blocks_windows_and_sizing(session: Session, problem: str) -> None:
+    prices = market_frame()
+    unknown_date = prices.index[-2].date().isoformat()
+    if problem == "column":
+        prices = prices.drop(columns=["Volume"])
+    else:
+        prices.loc[prices.index[-2], "Volume"] = -1 if problem == "negative" else None
+
+    result = analyze_market_frame(apple(session), prices, now=NOW)
+
+    assert result["status"] == "blocked"
+    assert unknown_date in result["volume_unknown_dates"]
+    assert result["horizons"]["5"]["absolute_return_pct"] is None
+    assert result["quote"]["price"] == 100
+    assert result["liquidity"]["sizing_volume_ready"] is False
+
+
+def test_benchmark_gap_preserves_absolute_observations_and_reports_missing_date(
+    session: Session,
+) -> None:
+    prices = market_frame()
+    missing = prices.index[-3].date().isoformat()
+    result = analyze_market_frame(
+        apple(session), prices, now=NOW, benchmark_frame=prices.drop(prices.index[-3]),
+    )
+
+    assert result["status"] == "ready"
+    assert result["benchmark_missing_dates"] == [missing]
+    assert result["horizons"]["5"]["absolute_return_pct"] == 0
+    assert result["horizons"]["5"]["industry_excess_return_pct"] is None
+    assert result["horizons"]["5"]["benchmark_missing_dates"] == [missing]
+    assert result["horizons"]["1"]["industry_excess_return_pct"] == 0
+
+
+def test_refresh_persists_missing_dates_and_recovers_after_data_repair(
+    session: Session, settings: Settings,
+) -> None:
+    security = apple(session)
+    complete = market_frame()
+    missing = complete.index[-2].date().isoformat()
+    provider = FixtureProvider({"AAPL": complete.drop(complete.index[-2]), "XLK": complete})
+    service = MarketResearchService(settings, provider)
+    service.refresh(session, [security.id], now=NOW)
+
+    blocked = get_market_research(session, security.id, now=NOW)
+    assert blocked["missing_dates"] == [missing]
+    assert blocked["horizons"]["5"]["missing_dates"] == [missing]
+    assert blocked["status"] == "blocked"
+    provider.frames["AAPL"] = complete
+    service.refresh(session, [security.id], now=NOW + timedelta(minutes=1))
+    repaired = get_market_research(session, security.id, now=NOW + timedelta(minutes=1))
+    assert repaired["status"] == "ready"
+    assert repaired["missing_dates"] == []
+    assert repaired["annualized_volatility_20_pct"] is not None
+    assert repaired["liquidity"]["sizing_volume_ready"] is True
+
+
+def test_quote_age_accepts_sqlite_naive_utc_timestamp() -> None:
+    assert quote_session_age(
+        "US", datetime(2026, 9, 15, 20), NOW,
+    ) == 1

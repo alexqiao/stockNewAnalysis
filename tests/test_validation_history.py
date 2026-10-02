@@ -85,3 +85,21 @@ def test_missing_data_does_not_extend_and_long_suspensions_are_bounded(
         assert len(provider.ranges) == 6
         assert problem == "suspension_limit"
         assert end == schedule.index[100].date()
+
+
+@pytest.mark.parametrize("problem", ["column", "cell", "negative"])
+def test_unknown_volume_never_extends_the_requested_window(session: Session, problem: str) -> None:
+    prices = market_frame(start="2024-01-02", end="2024-02-15")
+    if problem == "column":
+        prices = prices.drop(columns=["Volume"])
+    else:
+        prices.loc["2024-01-02", "Volume"] = -1 if problem == "negative" else None
+    provider = RangeProvider(prices)
+    repository = HistoryRepository(session, provider, allow_fetch=True)
+    schedule = calendar_for_market("US").schedule.loc["2024-01-02":"2024-02-15"]
+
+    _, end, problem = read_validation_history(repository, apple(session), schedule, 1)
+
+    assert end == date(2024, 1, 2)
+    assert problem is None
+    assert provider.ranges == [("AAPL", date(2024, 1, 2), date(2024, 1, 3))]

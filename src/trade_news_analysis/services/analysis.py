@@ -448,6 +448,10 @@ class EventAnalyzer:
 
         # Persistence failures must propagate for rollback, never commit a partial
         # replacement as though it were a failed model response.
+        if not self._claim_version(session, event, version):
+            return event
+        # Keep the SQLite write lock through the final fresh read and persistence,
+        # including first analyses that have no saved impact to invalidate yet.
         with Session(session.get_bind()) as reader:
             current_hashes: dict[int, str] = {}
             for impact, _themes in prepared:
@@ -466,8 +470,6 @@ class EventAnalyzer:
                     session.commit()
                     session.refresh(event)
                     return event
-        if not self._claim_version(session, event, version):
-            return event
         event.analyzed_evidence_version = version
         event.analysis_stale = False
         event.analysis_stale_reason = None

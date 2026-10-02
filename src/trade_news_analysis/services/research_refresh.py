@@ -183,6 +183,42 @@ def _save_unique(session: Session, model: Any, values: dict[str, Any]) -> bool:
     return True
 
 
+FINANCIAL_FACT_IDENTITY = (
+    "security_id", "source", "concept", "unit", "period_start", "period_end",
+    "accession", "form", "available_at",
+)
+
+
+def _save_financial_facts(session: Session, rows: list[dict[str, Any]]) -> int:
+    observations: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for values in rows:
+        identity = tuple(values.get(key) for key in FINANCIAL_FACT_IDENTITY)
+        observations.setdefault(identity, []).append(values)
+    count = 0
+    for identity, versions in observations.items():
+        if len({values["value"] for values in versions}) > 1:
+            # Conflicting values in one response are preserved without inventing
+            # their order or appending alternating observations on every refresh.
+            count += sum(_save_unique(session, ResearchFinancialFact, values)
+                         for values in versions)
+            continue
+        values = versions[0]
+        previous = session.scalar(select(ResearchFinancialFact).where(
+            *(getattr(ResearchFinancialFact, key) == value
+              for key, value in zip(FINANCIAL_FACT_IDENTITY, identity, strict=True)),
+        ).order_by(ResearchFinancialFact.observed_at.desc(), ResearchFinancialFact.id.desc())
+            .limit(1))
+        if previous is not None and previous.value == values["value"]:
+            continue
+        fingerprint = _hash([values["fingerprint"], previous.id]) if previous else (
+            values["fingerprint"]
+        )
+        count += _save_unique(session, ResearchFinancialFact, {
+            **values, "fingerprint": fingerprint,
+        })
+    return count
+
+
 def _source_failure(key: str, exc: Exception) -> tuple[str, str]:
     # Never store the exception URL/body: provider responses may echo credentials.
     if isinstance(exc, HTTPError):
@@ -268,6 +304,10 @@ def _save_sec_rows(
     if security is None:
         raise ValueError("证券已不存在，无法保存研究资料")
     security.provider_data = {**(security.provider_data or {}), "sec_cik": cik}
+    if model is ResearchFinancialFact:
+        return _save_financial_facts(session, [
+            {**row, "security_id": security_id} for row in rows
+        ])
     return sum(_save_unique(session, model, {**row, "security_id": security_id}) for row in rows)
 
 
@@ -506,6 +546,7 @@ def _save_tushare(
     session: Session, security: Security, rows: list[dict[str, Any]], now: datetime, capability: str
 ) -> int:
     count = 0
+    facts: list[dict[str, Any]] = []
     for item in rows:
         if capability == "fina_indicator":
             end, filed = _date(item.get("end_date")), _date(item.get("ann_date"))
@@ -536,7 +577,7 @@ def _save_tushare(
                 if values["available_at"] > now:
                     continue
                 values["fingerprint"] = _hash([security.id, metric, value, end, filed])
-                count += _save_unique(session, ResearchFinancialFact, values)
+                facts.append(values)
             continue
         date_field = "ex_date" if capability == "dividend" else "actual_date"
         day = _date(item.get(date_field))
@@ -562,7 +603,7 @@ def _save_tushare(
             now=now,
         )
         count += 1
-    return count
+    return count + _save_financial_facts(session, facts)
 
 
 def refresh_research_data(

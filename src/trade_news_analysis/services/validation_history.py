@@ -36,7 +36,7 @@ def read_validation_history(
         for stamp in closed.index[:count]:
             if stamp not in indexed.index:
                 return frame, end, None
-            volume = number(indexed.loc[stamp, "Volume"]) if "Volume" in indexed else 1.0
+            volume = number(indexed.loc[stamp, "Volume"]) if "Volume" in indexed else None
             if volume is None or volume < 0:
                 return frame, end, None
             if volume == 0:

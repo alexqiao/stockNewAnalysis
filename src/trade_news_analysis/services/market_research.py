@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from .history_repository import HistoryRepository
 
 HORIZONS = (1, 5, 20)
-MARKET_RESEARCH_VERSION = "market-observations-v2"
+MARKET_RESEARCH_VERSION = "market-observations-v3"
 CALENDAR_NAMES = {"A": "XSHG", "HK": "XHKG", "US": "XNYS"}
 
 
@@ -63,7 +63,8 @@ def quote_session_age(market: str, observed_at: datetime, now: datetime) -> int 
         calendar = calendar_for_market(market)
         start = pd.Timestamp(utc(observed_at).astimezone(calendar.tz).date())
         end = pd.Timestamp(utc(now).astimezone(calendar.tz).date())
-        if start < calendar.first_session or end > calendar.last_session or observed_at > now:
+        if (start < calendar.first_session or end > calendar.last_session
+                or utc(observed_at) > utc(now)):
             return None
         schedule = calendar.schedule.loc[start:end]
         closes = schedule["close"]
@@ -131,13 +132,62 @@ def adjusted_window_valid(bars: list[dict[str, Any]], metadata: dict[str, Any]) 
     )
 
 
-def _series_result(
+def _observation_window(
     bars: list[dict[str, Any]],
+    market: str,
+    now: datetime,
+    count: int,
+) -> dict[str, Any]:
+    window: dict[str, Any] = {
+        "bars": [], "missing_dates": [], "volume_unknown_dates": [],
+        "suspension_dates": [], "start_date": None, "end_date": None,
+        "window_dates": [], "enough_history": False, "complete": False,
+    }
+    if not bars:
+        return window
+    indexed = {bar["date"]: bar for bar in bars}
+    calendar = calendar_for_market(market)
+    closed = calendar.schedule[calendar.schedule["close"] <= pd.Timestamp(utc(now))]
+    dates = closed.loc[min(indexed):].index
+    observed_dates = []
+    for day in reversed(dates):
+        key = day.date().isoformat()
+        bar = indexed.get(key)
+        if bar is not None and bar.get("volume") == 0:
+            window["suspension_dates"].append(key)
+            continue
+        # Unknown sessions occupy their original position; only confirmed zero volume
+        # can extend the window to an earlier observation.
+        observed_dates.append(key)
+        if bar is None:
+            window["missing_dates"].append(key)
+        elif bar.get("volume") is None or bar["volume"] < 0:
+            window["volume_unknown_dates"].append(key)
+        else:
+            window["bars"].append(bar)
+        if len(observed_dates) == count:
+            break
+    for key in ("bars", "missing_dates", "volume_unknown_dates", "suspension_dates"):
+        window[key].reverse()
+    if observed_dates:
+        window.update(start_date=observed_dates[-1], end_date=observed_dates[0])
+    window["window_dates"] = list(reversed(observed_dates))
+    window["enough_history"] = len(observed_dates) == count
+    window["complete"] = bool(
+        window["enough_history"] and not window["missing_dates"]
+        and not window["volume_unknown_dates"]
+    )
+    return window
+
+
+def _series_result(
+    observation: dict[str, Any],
     metadata: dict[str, Any],
     horizon: int,
     benchmark_bars: list[dict[str, Any]],
     benchmark_metadata: dict[str, Any],
 ) -> dict[str, Any]:
+    benchmark_by_date = {bar["date"]: bar for bar in benchmark_bars}
     result: dict[str, Any] = {
         "horizon": horizon,
         "absolute_return_pct": None,
@@ -147,19 +197,31 @@ def _series_result(
         "end_date": None,
         "status": "insufficient_history",
         "blockers": [],
+        **{key: observation[key] for key in (
+            "missing_dates", "volume_unknown_dates", "suspension_dates",
+        )},
+        "benchmark_missing_dates": [
+            day for day in observation["window_dates"] if day not in benchmark_by_date
+        ],
     }
-    if len(bars) < horizon + 1:
+    result.update(start_date=observation["start_date"], end_date=observation["end_date"])
+    if observation["missing_dates"] or observation["volume_unknown_dates"]:
+        result["status"] = "blocked"
+        if observation["missing_dates"]:
+            result["blockers"].append("交易窗口缺少日线，不能把缺失行情视为停牌或顺延周期")
+        if observation["volume_unknown_dates"]:
+            result["blockers"].append("交易窗口成交量未知，不能确认实际交易观察值")
+        return result
+    if not observation["enough_history"]:
         result["blockers"].append(f"需要 {horizon + 1} 个完整交易日观察值")
         return result
-    window = bars[-horizon - 1 :]
-    result.update(start_date=window[0]["date"], end_date=window[-1]["date"])
+    window = observation["bars"]
     if not adjusted_window_valid(window, metadata):
         result["status"] = "blocked"
         result["blockers"].append("复权或 OHLC 口径未核实，避免公司行动污染收益")
         return result
     stock_return = (window[-1]["adj_close"] / window[0]["adj_close"] - 1) * 100
     result.update(status="ready", absolute_return_pct=stock_return)
-    benchmark_by_date = {bar["date"]: bar for bar in benchmark_bars}
     matched = [benchmark_by_date[bar["date"]] for bar in window if bar["date"] in benchmark_by_date]
     if len(matched) != len(window):
         result["blockers"].append("行业基准未配置或交易日不完全对齐，行业超额收益未知")
@@ -231,11 +293,17 @@ def analyze_market_frame(
     benchmark: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     metadata = dict(frame.attrs) if isinstance(frame, pd.DataFrame) else {}
+    observed_bars = closed_bars(frame, security.market, security.timezone, now)
     bars = [
         bar
-        for bar in closed_bars(frame, security.market, security.timezone, now)
+        for bar in observed_bars
         if bar.get("volume") != 0
     ]
+    windows = {
+        str(h): _observation_window(observed_bars, security.market, now, h + 1)
+        for h in HORIZONS
+    }
+    risk_window = windows["20"]
     benchmark_metadata = dict(benchmark_frame.attrs) if benchmark_frame is not None else {}
     benchmark_bars = (
         closed_bars(benchmark_frame, security.market, security.timezone, now)
@@ -282,19 +350,28 @@ def analyze_market_frame(
         blockers.append("没有已收盘的有效日线行情")
     if not adjusted_window_valid(bars[-21:], metadata):
         blockers.append("复权口径未核实或行情不完整，暂停收益与风险测算")
+    if risk_window["missing_dates"]:
+        blockers.append("风险观察窗口缺少日线，暂停收益与数量测算")
+    if risk_window["volume_unknown_dates"]:
+        blockers.append("风险观察窗口成交量未知，暂停收益与数量测算")
     if metadata.get("currency") != security.currency:
         blockers.append("行情币种与证券币种不一致或未知")
     horizons = {
-        str(h): _series_result(bars, metadata, h, benchmark_bars, benchmark_metadata)
+        str(h): _series_result(windows[str(h)], metadata, h, benchmark_bars, benchmark_metadata)
         for h in HORIZONS
     }
     volatility = None
-    if len(bars) >= 21 and adjusted_window_valid(bars[-21:], metadata):
+    risk_bars = risk_window["bars"] if risk_window["complete"] else []
+    if adjusted_window_valid(risk_bars, metadata):
         changes = [
             math.log(later["adj_close"] / earlier["adj_close"])
-            for earlier, later in zip(bars[-21:-1], bars[-20:], strict=True)
+            for earlier, later in zip(risk_bars[:-1], risk_bars[1:], strict=True)
         ]
         volatility = float(pd.Series(changes).std(ddof=1)) * math.sqrt(252) * 100
+    liquidity = _liquidity(risk_bars, metadata)
+    liquidity.update({key: risk_window[key] for key in (
+        "missing_dates", "volume_unknown_dates", "suspension_dates",
+    )})
     return {
         "version": MARKET_RESEARCH_VERSION,
         "security_id": security.id,
@@ -306,7 +383,11 @@ def analyze_market_frame(
         "source_version": metadata.get("source_version"),
         "horizons": horizons,
         "annualized_volatility_20_pct": volatility,
-        "liquidity": _liquidity(bars, metadata),
+        "liquidity": liquidity,
+        **{key: risk_window[key] for key in (
+            "missing_dates", "volume_unknown_dates", "suspension_dates",
+        )},
+        "benchmark_missing_dates": horizons["20"]["benchmark_missing_dates"],
         "benchmark": benchmark,
         "bars": bars,
         "benchmark_bars": benchmark_bars,

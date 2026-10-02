@@ -160,7 +160,7 @@ def test_old_signal_requests_exact_year_and_preserves_input_audit(session: Sessi
     assert audit.payload["window_dates"] == ["2024-01-02", "2024-01-03", "2024-01-04",
                                               "2024-01-05", "2024-01-08"]
     assert audit.payload["stock_metadata"]["source_version"]
-    assert audit.evaluation_version == "strict-sessions-v3"
+    assert audit.evaluation_version == "strict-sessions-v4"
     assert session.scalar(select(func.count()).select_from(SignalEvaluationAudit)) == 1
 
 

@@ -24,7 +24,7 @@ from .validation_history import read_validation_history
 
 RECORDING_VERSION = "execution-actions-v2"
 LEGACY_RECORDING_VERSION = "legacy-v1"
-ACTION_EVALUATION_VERSION = "dated-history-v1"
+ACTION_EVALUATION_VERSION = "dated-history-v2"
 VALIDATION_LABELS = {
     "unassessed": "尚未检查", "queued": "已安排复查", "not_mature": "交易窗口尚未成熟",
     "source_failed": "行情来源不可用", "history_missing": "历史行情缺失",

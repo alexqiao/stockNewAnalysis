@@ -71,6 +71,29 @@ def test_position_is_limited_by_risk_budget_after_explicit_costs(
     assert result["required_reduce_quantity"] == 0
 
 
+@pytest.mark.parametrize("problem", ["missing_session", "volume_unknown"])
+def test_market_window_gap_blocks_sizing_despite_complete_risk_inputs(
+    session: Session, settings: Settings, problem: str,
+) -> None:
+    security_id = configure_risk(session, settings)
+    prices = market_frame()
+    if problem == "missing_session":
+        prices = prices.drop(prices.index[-2])
+    else:
+        prices.loc[prices.index[-2], "Volume"] = None
+    MarketResearchService(settings, FixtureProvider({"AAPL": prices})).refresh(
+        session, [security_id], now=NOW,
+    )
+
+    result = build_risk_plan(session, security_id, now=NOW)
+
+    assert result["status"] == "blocked"
+    assert result["max_buy_quantity"] is None
+    assert result["target_quantity_cap"] is None
+    assert any("风险观察窗口" in blocker for blocker in result["blockers"])
+    assert "需具备单位明确且排除公司行动干扰的 20 日量能数据" in result["blockers"]
+
+
 def test_cash_sector_and_lot_constraints_reduce_order_capacity(
     session: Session,
     settings: Settings,
