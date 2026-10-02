@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
+from sqlalchemy import select, text
 
 from trade_news_analysis import api as api_module
 from trade_news_analysis.config import Settings
@@ -714,3 +716,64 @@ def test_pe_analysis_refresh_save_persistence_and_watchlist_access(
         assert cached["source_data"]["price"] == 100
         assert cached["source"]["status"] == "error"
         assert "upstream unavailable" in cached["source"]["error"]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+def test_pe_refresh_allows_independent_save_and_preserves_manual_inputs(
+    session_factory: SessionFactory, settings: Settings, existing: bool, fails: bool,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    from trade_news_analysis.schemas import PEAnalysisUpdate
+    from trade_news_analysis.services.pe_analysis import (
+        apply_snapshot,
+        apply_update,
+        default_assumptions,
+        get_or_create_profile,
+    )
+
+    fundamentals = FakeFundamentalProvider()
+    with session_factory() as session:
+        security = session.scalar(select(Security).where(Security.symbol == "AAPL"))
+        assert security is not None
+        security_id = security.id
+        if existing:
+            apply_snapshot(
+                get_or_create_profile(session, security), fundamentals.fetch("US", "AAPL"),
+            )
+            session.commit()
+    original_fetch = fundamentals.fetch
+    fundamentals.fail = fails
+    saved_during_fetch = False
+
+    def fetch_with_manual_save(
+        market: str, symbol: str, provider_data: Mapping[str, Any] | None = None,
+    ) -> FundamentalSnapshot:
+        nonlocal saved_during_fetch
+        with session_factory() as writer:
+            writer.execute(text("PRAGMA busy_timeout=0"))
+            security = writer.get(Security, security_id)
+            assert security is not None
+            security.industry = "saved during refresh"
+            profile = get_or_create_profile(writer, security)
+            apply_update(profile, PEAnalysisUpdate.model_validate({
+                "overrides": {"price": 80}, "assumptions": default_assumptions(),
+            }))
+            writer.commit()
+            saved_during_fetch = True
+        return original_fetch(market, symbol, provider_data)
+
+    monkeypatch.setattr(fundamentals, "fetch", fetch_with_manual_save)
+    app = create_app(settings, session_factory, fundamental_provider=fundamentals)
+    with TestClient(app) as client:
+        endpoint = f"/api/v1/securities/{security_id}/pe-analysis"
+        result = client.post(endpoint + "/refresh")
+        assert result.status_code == (502 if fails else 200)
+        assert saved_during_fetch
+        cached = client.get(endpoint).json()
+        assert cached["effective_inputs"]["price"] == {"value": 80, "provenance": "manual"}
+        assert cached["source"]["status"] == ("error" if fails else "ready")
+        assert cached["source_data"]["price"] == (100 if existing or not fails else None)
+    with session_factory() as session:
+        security = session.get(Security, security_id)
+        assert security is not None and security.industry == "saved during refresh"

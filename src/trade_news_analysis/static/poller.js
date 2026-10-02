@@ -23,7 +23,7 @@
       }
       return data;
     } catch (error) {
-      if (timedOut) throw new Error('请求超时，后台操作可能仍在进行；请核对状态后重试。');
+      if (timedOut) throw new Error('请求超时，后台操作可能已保存或仍在进行；请先核对状态再重试。');
       throw error;
     } finally {
       window.clearTimeout(timer);

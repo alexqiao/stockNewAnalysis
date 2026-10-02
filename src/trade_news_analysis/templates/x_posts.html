@@ -84,9 +84,7 @@ document.querySelectorAll('.decision').forEach(function (button) {
     controls.forEach(control => { control.disabled = true; });
     let refreshing = false;
     try {
-      const response = await fetch('/api/v1/x/posts/' + card.dataset.id + '/decision', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({decision: button.dataset.decision})});
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.detail || 'HTTP ' + response.status);
+      const data = await window.RunPoller.request('/api/v1/x/posts/' + card.dataset.id + '/decision', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({decision: button.dataset.decision})});
       const notice = data.message || '人工决定已保存。';
       showDecisionMessage(notice);
       let remembered = false;

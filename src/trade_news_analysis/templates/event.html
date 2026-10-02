@@ -50,14 +50,12 @@ document.getElementById('reanalyze').addEventListener('click', async function ()
   message.textContent = '正在提交分析…';
   let queued = false;
   try {
-    const response = await fetch('/api/v1/events/' + this.dataset.eventId + '/analyses', {method: 'POST'});
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'HTTP ' + response.status);
+    await window.RunPoller.request('/api/v1/events/' + this.dataset.eventId + '/analyses', {method: 'POST'});
     queued = true;
     this.textContent = '已排队';
     message.textContent = '分析已排队，完成后刷新页面查看。';
   } catch (error) {
-    message.textContent = '未启动分析：' + error.message;
+    message.textContent = '提交结果未确认：' + error.message;
   } finally {
     if (!queued) this.disabled = false;
   }

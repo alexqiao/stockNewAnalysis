@@ -42,8 +42,14 @@ function bindRow(row) {
   const market = row.querySelector('[data-field="market"]');
   const selected = row.querySelector('.selected-security');
   const results = row.querySelector('.search-results');
-  let timer;
-  row.querySelector('.remove').onclick = function () { row.remove(); refreshOrderButtons(); };
+  let timer, controller, searchRevision = 0;
+  function invalidateSearch() {
+    searchRevision += 1;
+    clearTimeout(timer);
+    controller?.abort(); controller = null;
+    closeResults(row);
+  }
+  row.querySelector('.remove').onclick = function () { invalidateSearch(); row.remove(); refreshOrderButtons(); };
   row.querySelector('.move-up').onclick = function () {
     const previous = row.previousElementSibling;
     if (previous) tbody.insertBefore(row, previous);
@@ -55,30 +61,43 @@ function bindRow(row) {
     refreshOrderButtons();
   };
   input.oninput = function () {
+    invalidateSearch();
     securityId.value = '';
     selected.textContent = '尚未确认，将在保存时按精确代码或公司名称解析。';
-    clearTimeout(timer);
-    if (input.value.trim().length < 1) { closeResults(row); return; }
+    const query = input.value.trim(), selectedMarket = market.value, revision = searchRevision;
+    if (!query) return;
     timer = setTimeout(async function () {
-      const params = new URLSearchParams({q: input.value.trim(), limit: '12'});
-      if (market.value) params.set('market', market.value);
-      const response = await fetch('/api/v1/securities?' + params.toString());
-      const matches = response.ok ? await response.json() : [];
-      results.replaceChildren();
-      matches.forEach(function (security) {
-        const option = document.createElement('button');
-        option.type = 'button'; option.className = 'search-option';
-        option.textContent = security.market + ' · ' + security.symbol + ' · ' + security.name;
-        option.onclick = function () {
-          securityId.value = security.id; input.value = security.symbol; market.value = security.market;
-          selected.textContent = option.textContent; closeResults(row);
-        };
-        results.appendChild(option);
-      });
-      if (!matches.length) {
-        const empty = document.createElement('span'); empty.className = 'search-empty'; empty.textContent = '没有模糊匹配，可检查后直接保存精确代码。'; results.appendChild(empty);
-      }
-      results.classList.remove('hidden');
+      const current = new AbortController(); controller = current;
+      const isCurrent = () => revision === searchRevision && row.isConnected &&
+        input.value.trim() === query && market.value === selectedMarket;
+      const params = new URLSearchParams({q: query, limit: '12'});
+      if (selectedMarket) params.set('market', selectedMarket);
+      try {
+        const matches = await window.RunPoller.request('/api/v1/securities?' + params.toString(), {signal: current.signal});
+        if (!isCurrent()) return;
+        results.replaceChildren();
+        matches.forEach(function (security) {
+          const option = document.createElement('button');
+          option.type = 'button'; option.className = 'search-option';
+          option.textContent = security.market + ' · ' + security.symbol + ' · ' + security.name;
+          option.onclick = function () {
+            if (!isCurrent()) return;
+            invalidateSearch();
+            securityId.value = security.id; input.value = security.symbol; market.value = security.market;
+            selected.textContent = option.textContent;
+          };
+          results.appendChild(option);
+        });
+        if (!matches.length) {
+          const empty = document.createElement('span'); empty.className = 'search-empty'; empty.textContent = '没有模糊匹配，可检查后直接保存精确代码。'; results.appendChild(empty);
+        }
+        results.classList.remove('hidden');
+      } catch (error) {
+        if (current.signal.aborted || !isCurrent()) return;
+        const notice = document.createElement('span'); notice.className = 'search-empty';
+        notice.textContent = '搜索暂时不可用，可核对后直接保存精确代码。';
+        results.replaceChildren(notice); results.classList.remove('hidden');
+      } finally { if (controller === current) controller = null; }
     }, 220);
   };
   market.onchange = function () { securityId.value = ''; input.dispatchEvent(new Event('input')); };
@@ -109,15 +128,7 @@ document.getElementById('save').onclick = async function () {
   document.dispatchEvent(new Event('watchlist-saving'));
   let saved = false;
   try {
-    const response = await fetch('/api/v1/watchlist', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({items: items})});
-    if (!response.ok) {
-      let detail = '服务器返回 HTTP ' + response.status;
-      try {
-        const error = await response.json();
-        detail = Array.isArray(error.detail) ? error.detail.map(item => item.msg).join('；') : error.detail || detail;
-      } catch (_) { /* A proxy can return an HTML error page. */ }
-      throw new Error(detail);
-    }
+    await window.RunPoller.request('/api/v1/watchlist', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({items: items})});
     saved = true;
     document.dispatchEvent(new Event('watchlist-saved'));
     message.textContent = '已保存，正在刷新…';
@@ -134,4 +145,4 @@ document.getElementById('save').onclick = async function () {
     }
   }
 };
-</script><script src="/static/holdings.js" defer></script>{% endblock %}
+</script><script src="/static/holdings.js?v={{ asset_version }}" defer></script>{% endblock %}

@@ -97,19 +97,22 @@
 {% block scripts %}
 <script>
 const themeSearch = document.getElementById('theme-search');
-let themeTimer;
+let themeTimer, themeController, themeRevision = 0;
 themeSearch.addEventListener('input', function () {
+  const revision = ++themeRevision;
   clearTimeout(themeTimer);
+  themeController?.abort(); themeController = null;
   const value = this.value;
   themeTimer = setTimeout(async function () {
+    const current = new AbortController(); themeController = current;
     try {
-      const response = await fetch('/api/v1/themes?' + new URLSearchParams({q: value, limit: '30'}));
-      if (!response.ok || themeSearch.value !== value) return;
-      const themes = await response.json();
+      const themes = await RunPoller.request('/api/v1/themes?' + new URLSearchParams({q: value, limit: '30'}), {signal: current.signal});
+      if (revision !== themeRevision || themeSearch.value !== value) return;
       document.getElementById('theme-options').replaceChildren(...themes.map(function (theme) {
         const option = document.createElement('option'); option.value = theme.name; return option;
       }));
     } catch (error) { /* Exact theme names can still be submitted if suggestions fail. */ }
+    finally { if (themeController === current) themeController = null; }
   }, 220);
 });
 document.addEventListener('DOMContentLoaded', function () {
@@ -117,10 +120,12 @@ document.addEventListener('DOMContentLoaded', function () {
   const message = document.getElementById('run-message');
   const storageKey = 'pipeline-run';
   const phases = {ingestion: '采集', analysis: '分析', snapshots: '保存快照', evaluation: '验证', finished: '已结束'};
+  let monitorHandle;
   function follow(runId) {
+    monitorHandle?.stop();
     button.disabled = true;
     message.classList.remove('hidden');
-    RunPoller.start({runId, storageKey,
+    monitorHandle = RunPoller.start({runId, storageKey,
       onUpdate(run) { message.textContent = '任务 #' + run.id + ' · ' + (phases[run.phase] || run.phase || run.status); },
       onComplete(run) {
         button.disabled = false;
@@ -146,12 +151,15 @@ document.addEventListener('DOMContentLoaded', function () {
       const data = await RunPoller.request('/api/v1/runs/ingest', {method: 'POST'});
       follow(data.id);
     } catch (error) {
-      message.textContent = '启动失败：' + error.message;
+      message.textContent = '提交结果未确认：' + error.message;
       button.disabled = false;
     }
   });
   const existing = RunPoller.restore(storageKey);
   if (existing) follow(existing);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) { const pending = RunPoller.restore(storageKey); if (pending) follow(pending); }
+  });
 });
 </script>
 {% endblock %}

@@ -54,12 +54,9 @@
     return {port: Number(port.value), client_id: Number(clientId.value)};
   }
   async function request(endpoint, data) {
-    const response = await fetch('/api/v1/holdings/ibkr/' + endpoint, {
+    return window.RunPoller.request('/api/v1/holdings/ibkr/' + endpoint, {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '连接参数无效，请检查端口和 Client ID');
-    return result;
   }
   function setBusy(value) {
     busy = value;
@@ -99,7 +96,7 @@
       message.textContent = '同步完成，正在刷新持仓与分析…';
       window.location.reload();
     } catch (error) {
-      message.textContent = error.message + '。原持仓数据保留；刷新页面可查看最近同步状态。';
+      message.textContent = error.message + '。当前页面保留上次显示的持仓；刷新页面可核对最近同步状态。';
       setBusy(false);
     }
   });

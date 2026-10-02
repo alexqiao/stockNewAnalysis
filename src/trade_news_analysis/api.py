@@ -870,20 +870,23 @@ def update_pe_analysis(
 def refresh_pe_analysis(security_id: int, request: Request) -> dict[str, Any]:
     with _session(request) as session:
         security = _require_watchlisted_security(session, security_id)
-        profile = get_or_create_profile(session, security)
-        try:
-            snapshot = request.app.state.fundamental_provider.fetch(
-                security.market,
-                security.symbol,
-                security.provider_data or {},
-            )
-        except Exception as exc:
+        market, symbol = security.market, security.symbol
+        provider_data = dict(security.provider_data or {})
+    try:
+        snapshot = request.app.state.fundamental_provider.fetch(market, symbol, provider_data)
+    except Exception as exc:
+        with _session(request) as session:
+            security = _require_watchlisted_security(session, security_id)
+            profile = get_or_create_profile(session, security)
             record_refresh_error(profile, exc)
             session.commit()
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="自动基础数据刷新失败，已保留上次成功数据",
-            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="自动基础数据刷新失败，已保留上次成功数据",
+        ) from exc
+    with _session(request) as session:
+        security = _require_watchlisted_security(session, security_id)
+        profile = get_or_create_profile(session, security)
         apply_snapshot(profile, snapshot)
         if snapshot.market_cap is not None:
             security.market_cap = snapshot.market_cap
