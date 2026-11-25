@@ -268,10 +268,13 @@ def _valuation_blockers(pe_summary: Mapping[str, Any], now: datetime) -> list[st
     if freshness:
         blockers.append(freshness)
     if (
-        pe_summary.get("price_provenance") != "manual"
+        pe_summary.get("price_provenance") not in {"manual", "market"}
         and pe_summary.get("source_status") == "error"
     ):
         blockers.append("自动数据刷新失败，需核对报价来源")
+    elif (pe_summary.get("price_provenance") == "market"
+          and pe_summary.get("source_status") == "error"):
+        blockers.append("财务基础数据刷新失败，需核对盈利数据来源")
     year = pe_summary.get("valuation_year")
     if isinstance(year, int) and year < now.year:
         blockers.append("第一预测年度已过去，需更新盈利基准和估值假设")
@@ -296,7 +299,7 @@ def _pending_action_explanation(
     if price_freshness:
         price_issues.append(price_freshness)
     if (
-        pe_summary.get("price_provenance") != "manual"
+        pe_summary.get("price_provenance") not in {"manual", "market"}
         and pe_summary.get("source_status") == "error"
     ):
         price_issues.append("自动报价来源最近刷新失败")

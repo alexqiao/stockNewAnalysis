@@ -9,12 +9,12 @@
   const auditLabels = {
     created: '建立核验项', manual_review: '人工更新', source_changed: '来源变化，重新核验',
     restored: '恢复核验', deadline: '复核期限已到', not_in_plan: '已不在当前行动计划',
-    source_unavailable: '原始来源已不可用'
+    source_unavailable: '原始来源已不可用', calendar_recovered: '交易日历恢复，已补算期限'
   };
 
   function formatTime(value) {
     const date = new Date(value);
-    if (!value || Number.isNaN(date.getTime())) return value || '未填写';
+    if (!value || Number.isNaN(date.getTime())) return value || '待确定';
     return date.toLocaleString('zh-CN', {hour12: false, timeZoneName: 'short'});
   }
 
@@ -172,6 +172,11 @@
       due.textContent = formatTime(result.review_due_at);
     }
     form.dataset.currentDue = result.review_due_at || '';
+    const deadlineNote = item.querySelector('[data-deadline-note]');
+    if (deadlineNote) {
+      deadlineNote.textContent = result.review_deadline_note || '';
+      deadlineNote.hidden = !result.review_deadline_note;
+    }
     form.elements.namedItem('review_due_at').value = '';
     form.elements.namedItem('status').value = result.status;
     const note = item.querySelector('[data-workflow-note]');

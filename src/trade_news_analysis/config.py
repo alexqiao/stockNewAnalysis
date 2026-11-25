@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self
@@ -89,7 +90,11 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/trade_news.db"
     llm_base_url: str = "https://openrouter.ai/api/v1"
     llm_api_key: SecretStr | None = None
-    llm_model: str = "stealth/space-bunny-alpha"
+    llm_model: str = "z-ai/glm-5.3-flash"
+    llm_enabled: bool = True
+    llm_daily_budget_usd: Decimal = Field(default=Decimal("1"), ge=0, le=1,
+                                         allow_inf_nan=False, decimal_places=6)
+    llm_max_output_tokens: int = Field(default=4096, ge=128, le=8192)
     llm_thinking: Literal["enabled", "disabled"] | None = None
     tushare_token: SecretStr | None = None
     tushare_news_enabled: bool = False
@@ -120,6 +125,7 @@ class Settings(BaseSettings):
     x_browser_profile_path: Path = Path("./data/x-browser-profile")
     request_timeout_seconds: float = Field(default=20.0, ge=1, le=120)
     auto_analyze: bool = True
+    analysis_max_candidates: int = Field(default=2, ge=1, le=30)
     app_timezone: str = "America/New_York"
     telegram_enabled: bool = False
     telegram_bot_token: SecretStr | None = None
@@ -205,7 +211,9 @@ class Settings(BaseSettings):
 
     @property
     def llm_configured(self) -> bool:
-        return bool(self.llm_api_key and self.llm_api_key.get_secret_value().strip())
+        return bool(
+            self.llm_enabled and self.llm_api_key and self.llm_api_key.get_secret_value().strip()
+        )
 
     @property
     def telegram_token_configured(self) -> bool:

@@ -15,7 +15,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from ..models import Security
 
 TRACKING_QUERY_PREFIXES = ("utm_", "guccounter", "soc_src", "soc_trk")
-TOKEN_RE = re.compile(r"[a-z0-9]+")
+BLS_EMPLOYMENT_SOURCE = "BLS Employment Situation"
+WORD_RE = re.compile(r"[^\W_]+")
 CJK_RE = re.compile(r"[\u3400-\u9fff]+")
 TAG_RE = re.compile(r"<[^>]+>")
 SPACE_RE = re.compile(r"\s+")
@@ -48,12 +49,17 @@ class NormalizedArticle:
     hinted_symbols: set[str] = field(default_factory=set)
     raw_data: dict[str, Any] = field(default_factory=dict)
     fingerprint_hint: str = ""
+    provider_record_id: str = ""
+    fetched_at: datetime | None = None
 
     @property
     def fingerprint(self) -> str:
         if self.fingerprint_hint:
             return hashlib.sha256(f"hint:{self.fingerprint_hint}".encode()).hexdigest()
-        return article_fingerprint(self.source, self.title, self.published_at, self.url)
+        return article_fingerprint(
+            self.source, self.title, self.published_at, self.url,
+            summary=self.summary, provider_record_id=self.provider_record_id,
+        )
 
 
 def json_safe(value: Any) -> dict[str, Any]:
@@ -117,12 +123,12 @@ def normalize_url(url: str) -> str:
 
 
 def normalize_title(title: str) -> str:
-    return " ".join(TOKEN_RE.findall(clean_text(title).casefold()))
+    return " ".join(WORD_RE.findall(clean_text(title).casefold()))
 
 
 def title_tokens(title: str) -> set[str]:
     normalized = clean_text(title).casefold()
-    tokens = TOKEN_RE.findall(normalized)
+    tokens = WORD_RE.findall(CJK_RE.sub(" ", normalized))
     result = {
         token[:-1] if len(token) > 4 and token.endswith("s") else token
         for token in tokens
@@ -142,15 +148,34 @@ def title_similarity(left: str, right: str) -> float:
 
 
 def article_fingerprint(
-    source: str, title: str, published_at: datetime | None, canonical_url: str
+    source: str, title: str, published_at: datetime | None, canonical_url: str,
+    *, summary: str = "", provider_record_id: str = "",
 ) -> str:
     normalized_url = normalize_url(canonical_url)
     if normalized_url:
         basis = f"url:{normalized_url}"
+    elif provider_record_id:
+        basis = json.dumps(["record", source.casefold(), provider_record_id])
     else:
-        date = ensure_aware(published_at).date().isoformat() if published_at else "unknown"
-        basis = f"fallback:{source.casefold()}:{normalize_title(title)}:{date}"
+        timestamp = ensure_aware(published_at).isoformat() if published_at else None
+        basis = json.dumps([
+            "fallback", source.casefold(), normalize_title(title), timestamp, clean_text(summary),
+        ], ensure_ascii=False)
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()
+
+
+def legacy_fallback_fingerprint(source: str, title: str, published_at: datetime | None) -> str:
+    """Locate a possible pre-Unicode row. This weak key alone cannot identify an article."""
+    title = " ".join(re.findall(r"[a-z0-9]+", clean_text(title).casefold()))
+    date = ensure_aware(published_at).date().isoformat() if published_at else "unknown"
+    return hashlib.sha256(f"fallback:{source.casefold()}:{title}:{date}".encode()).hexdigest()
+
+
+def provider_record_id(provider: str, *values: Any) -> str:
+    for value in values:
+        if isinstance(value, str | int) and not isinstance(value, bool) and str(value).strip():
+            return f"{provider}:{str(value).strip()}"
+    return ""
 
 
 def _nested_url(value: Any) -> str:
@@ -197,6 +222,9 @@ def normalize_yfinance_item(item: dict[str, Any], symbol: str) -> NormalizedArti
         published_at=published,
         hinted_symbols={symbol.upper()},
         raw_data=json_safe(item),
+        provider_record_id=provider_record_id(
+            "yfinance", content.get("id"), item.get("uuid"), item.get("id"),
+        ),
     )
 
 

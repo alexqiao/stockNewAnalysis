@@ -13,6 +13,7 @@ from _thread import LockType
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from dataclasses import fields as dataclass_fields
 from datetime import date, timedelta
 from time import monotonic
 from typing import Any, NoReturn, Protocol
@@ -23,6 +24,7 @@ import pandas as pd
 from investormate import Stock
 
 from ..config import Settings
+from ..schemas import PEValuationBasis
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +53,7 @@ class SecurityRecord:
 
 
 @dataclass(slots=True)
-class FundamentalSnapshot:
+class FundamentalSnapshot(PEValuationBasis):
     fiscal_year: int | None
     price: float | None
     market_cap: float | None
@@ -59,6 +61,9 @@ class FundamentalSnapshot:
     revenue: float | None
     net_income: float | None
     source: str = "investormate/yfinance"
+
+    def valuation_basis(self) -> dict[str, Any]:
+        return {f.name: getattr(self, f.name) for f in dataclass_fields(PEValuationBasis)}
 
 
 class SecurityMasterProvider(Protocol):
@@ -672,32 +677,56 @@ class InvestorMateFundamentalProvider:
         stock = Stock(yahoo_symbol(market, symbol, provider_data))
         info = stock.info or {}
         statement = stock.income_statement or {}
-        fiscal_year, statement_row = _latest_complete_income_statement(statement)
+        period, statement_row = _latest_complete_income_statement(statement)
+        metadata = provider_data or {}
         shares = _as_float(info.get("sharesOutstanding"))
-        if shares is None and statement_row:
-            shares = _first_number(
-                statement_row,
-                "Diluted Average Shares",
-                "Basic Average Shares",
-            )
+        share_type = "current_outstanding" if shares is not None else None
+        if shares is None:
+            for key, kind in (("Diluted Average Shares", "weighted_average_diluted"),
+                              ("Basic Average Shares", "weighted_average_basic")):
+                shares = _as_float(statement_row.get(key))
+                if shares is not None:
+                    share_type = kind
+                    break
+        common_income = _as_float(statement_row.get("Net Income Common Stockholders"))
+        quote_unit = metadata.get("quote_share_unit")
+        if not quote_unit:
+            description = " ".join(str(value or "") for value in (
+                metadata.get("instrument_type"), info.get("longName"), info.get("shortName"),
+            ))
+            if re.search(r"\b(?:ADR|ADS|deposit[ao]ry (?:shares?|receipts?))\b", description, re.I):
+                quote_unit = "adr"
+            elif re.search(r"\b(?:ordinary|common) (?:stock|shares?)\b", description, re.I):
+                quote_unit = "ordinary"
         return FundamentalSnapshot(
-            fiscal_year=fiscal_year,
+            fiscal_year=int(period[:4]) if period else None,
             price=_as_float(stock.price),
             market_cap=_as_float(stock.market_cap) or _as_float(info.get("marketCap")),
             shares_outstanding=shares,
             revenue=_first_number(statement_row, "Total Revenue", "Operating Revenue"),
-            net_income=_first_number(
-                statement_row,
-                "Net Income Common Stockholders",
-                "Net Income",
-            ),
+            net_income=common_income if common_income is not None else
+            _as_float(statement_row.get("Net Income")),
             source=self.name,
+            reporting_currency=info.get("financialCurrency"),
+            quote_currency=info.get("currency"),
+            amount_unit="units",  # yfinance supplies reportedValue.raw in its income statement.
+            net_income_basis="common_stockholders" if common_income is not None else None,
+            financial_period_end=period,
+            share_count_type=share_type,
+            share_count_unit=metadata.get("share_count_unit") or (
+                "ordinary" if quote_unit == "ordinary" else None
+            ),
+            share_count_as_of=period if share_type in {
+                "weighted_average_diluted", "weighted_average_basic",
+            } else None,
+            quote_share_unit=quote_unit,
+            adr_ratio=_as_float(metadata.get("adr_ratio")),
         )
 
 
 def _latest_complete_income_statement(
     statement: Mapping[str, Any],
-) -> tuple[int | None, Mapping[str, Any]]:
+) -> tuple[str | None, Mapping[str, Any]]:
     for period in sorted(statement, reverse=True):
         row = statement.get(period)
         if not isinstance(row, Mapping):
@@ -706,7 +735,7 @@ def _latest_complete_income_statement(
         net_income = _first_number(row, "Net Income Common Stockholders", "Net Income")
         match = re.match(r"(\d{4})", str(period))
         if match and revenue is not None and net_income is not None:
-            return int(match.group(1)), row
+            return str(period), row
     return None, {}
 
 

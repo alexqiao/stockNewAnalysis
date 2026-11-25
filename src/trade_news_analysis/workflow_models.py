@@ -28,8 +28,13 @@ class ActionTask(Base):
     revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     __mapper_args__ = {"version_id_col": revision, "version_id_generator": False}
     expiration_reason: Mapped[str] = mapped_column(String(40), default="")
-    review_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    review_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     review_due_manual: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    review_anchor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_deadline_status: Mapped[str] = mapped_column(
+        String(32), default="ready", server_default="ready"
+    )
+    review_deadline_note: Mapped[str] = mapped_column(Text, default="", server_default="")
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -77,7 +82,12 @@ class XClaim(Base):
     revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     __mapper_args__ = {"version_id_col": revision, "version_id_generator": False}
     expiration_reason: Mapped[str] = mapped_column(String(40), default="")
-    review_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    review_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    review_due_manual: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    review_deadline_status: Mapped[str] = mapped_column(
+        String(32), default="ready", server_default="ready"
+    )
+    review_deadline_note: Mapped[str] = mapped_column(Text, default="", server_default="")
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

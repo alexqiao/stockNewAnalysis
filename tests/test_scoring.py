@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -10,15 +12,31 @@ from trade_news_analysis.models import Event, EventSecurityImpact, Security, Sec
 from trade_news_analysis.services.evidence import EVIDENCE_RULE_VERSION
 from trade_news_analysis.services.scoring import (
     FRESHNESS_RULE_VERSION,
+    LEGACY_SCORING_VERSION,
+    SCORE_WEIGHTS,
+    SCORING_VERSION,
     aggregate_security,
     calculate_opportunity_score,
+    calculate_research_score,
     evidence_quality,
     evidence_rule_version,
     freshness_decay,
+    impact_scoring,
     rebuild_signal_snapshots,
+    scoring_inputs,
+    scoring_rule_version,
     summarize_components,
 )
 
+
+def scored_impact(**kwargs: Any) -> EventSecurityImpact:
+    score = kwargs.get("opportunity_score", 80)
+    dimensions = {name: 5.0 for name in SCORE_WEIGHTS}
+    dimensions.update(market_neglect=0, novelty_unpriced=0, demand_certainty=(score - 60) / 4)
+    return EventSecurityImpact(
+        **kwargs, **dimensions, risk_penalty=0,
+        research_inputs={"scoring": scoring_inputs(dimensions, 0)},
+    )
 
 def test_weighted_score_and_source_corroboration() -> None:
     values = {
@@ -31,7 +49,8 @@ def test_weighted_score_and_source_corroboration() -> None:
         "evidence_quality": 5,
         "verification_speed": 5,
     }
-    assert calculate_opportunity_score(values, risk_penalty=10) == 90
+    assert calculate_opportunity_score(values, risk_penalty=10) == 70
+    assert calculate_research_score(values, risk_penalty=10) == 90
     assert evidence_quality(1) == 2
     assert evidence_quality(3) == 5
     assert freshness_decay(5, 5) == 0.5
@@ -49,7 +68,7 @@ def test_summarize_components_supports_legacy_snapshot_schema() -> None:
                     "decay": 0.5,
                     "contribution": 20.0,
                 }
-            ]
+            ], scoring_version=LEGACY_SCORING_VERSION
         )
     )
 
@@ -70,7 +89,7 @@ def test_opposing_events_create_high_conflict(session: Session) -> None:
     session.flush()
     for event, direction in ((bullish, "bullish"), (bearish, "bearish")):
         session.add(
-            EventSecurityImpact(
+            scored_impact(
                 event_id=event.id,
                 security_id=security.id,
                 evidence_rule_version=(EVIDENCE_RULE_VERSION if direction == "bullish"
@@ -117,7 +136,7 @@ def test_single_event_score_decays_and_expires(session: Session) -> None:
     session.add(event)
     session.flush()
     session.add(
-        EventSecurityImpact(
+        scored_impact(
             event_id=event.id,
             security_id=security.id,
             status="complete",
@@ -162,7 +181,7 @@ def test_rebuild_skips_unchanged_states_and_ranks_within_market(session: Session
         session.add(event)
         session.flush()
         session.add(
-            EventSecurityImpact(
+            scored_impact(
                 event_id=event.id,
                 security_id=security.id,
                 status="complete",
@@ -199,7 +218,7 @@ def test_rebuild_clears_invalidated_evidence_once(
     event = Event(event_key="invalidated", title="新增订单", status="complete", occurred_at=now)
     session.add(event)
     session.flush()
-    impact = EventSecurityImpact(
+    impact = scored_impact(
         event_id=event.id,
         security_id=security.id,
         status="complete",
@@ -235,6 +254,8 @@ def test_rebuild_clears_invalidated_evidence_once(
         assert snapshot.evidence_event_ids == []
         assert snapshot.components == {
             "research_score": 0, "decision_score": 0, "events": [],
+            "scoring_rule_version": SCORING_VERSION,
+            "scoring_status": "ready", "scoring_blockers": [],
             "evidence_rule_version": EVIDENCE_RULE_VERSION,
             "freshness_rule_version": FRESHNESS_RULE_VERSION,
             "market": "US", "freshness_status": "ready", "freshness_blockers": [],
@@ -257,6 +278,8 @@ def test_rebuild_ignores_later_inserted_older_snapshots(session: Session) -> Non
             horizon=5,
             as_of=now,
             components={"research_score": 0, "decision_score": 0, "events": [],
+            "scoring_rule_version": SCORING_VERSION,
+            "scoring_status": "ready", "scoring_blockers": [],
                         "evidence_rule_version": EVIDENCE_RULE_VERSION,
                         "freshness_rule_version": FRESHNESS_RULE_VERSION,
                         "market": "US", "freshness_status": "ready", "freshness_blockers": []},
@@ -277,3 +300,127 @@ def test_rebuild_ignores_later_inserted_older_snapshots(session: Session) -> Non
     session.commit()
 
     assert rebuild_signal_snapshots(session, now + timedelta(minutes=10)) == []
+
+
+def component(event_id: int, score: float, confidence: float, side: str = "bullish") -> dict:
+    return {"event_id": event_id, "direction": side, "opportunity_score": score,
+            "confidence": confidence, "decay": 1,
+            "contribution": score * confidence * (1 if side == "bullish" else -1)}
+
+
+def test_weak_corroboration_and_duplicates_do_not_dilute_primary_evidence() -> None:
+    primary = component(1, 80, 0.8)
+    weak = [component(index, 20, 0.2) for index in range(2, 5)]
+    baseline = summarize_components([primary])
+    assert baseline[1:3] == (64, 0.8)
+    assert summarize_components([primary, *weak]) == baseline
+    assert summarize_components([primary, primary, *weak, *weak]) == baseline
+    assert summarize_components([*reversed(weak), primary]) == baseline
+    legacy = summarize_components([primary, *weak], scoring_version=LEGACY_SCORING_VERSION)
+    assert legacy[1:3] == pytest.approx((19, 0.35))
+
+
+def test_counterevidence_deducts_without_duplicate_amplification() -> None:
+    primary = component(1, 80, 0.8)
+    contrary = component(2, 40, 0.4, "bearish")
+    result = summarize_components([primary, contrary])
+    assert result[1:4] == pytest.approx((28.8, 0.48, 0.4))
+    assert summarize_components([primary, contrary, contrary]) == result
+    assert summarize_components([primary, component(3, 80, 0.8, "bearish")])[1] == 0
+
+
+def test_speculative_dimensions_cannot_cross_execution_threshold() -> None:
+    dimensions = {name: 1.0 for name in SCORE_WEIGHTS}
+    dimensions.update(market_neglect=0, novelty_unpriced=0)
+    baseline = calculate_opportunity_score(dimensions, 0)
+    dimensions.update(market_neglect=5, novelty_unpriced=5)
+    assert baseline == calculate_opportunity_score(dimensions, 0) == 16
+    assert calculate_research_score(dimensions, 0) == 36
+
+
+def test_unknown_legacy_impact_blocks_mixed_execution_without_rewriting_history(
+    session: Session,
+) -> None:
+    security = session.scalar(select(Security).where(Security.symbol == "AAPL"))
+    assert security is not None
+    now = datetime(2026, 8, 3, 12, tzinfo=UTC)
+    old = SecuritySignalSnapshot(
+        security=security, as_of=now - timedelta(days=1), horizon=5,
+        score=90, direction="bullish", components={"decision_score": 90},
+    )
+    session.add(old)
+    for index in range(2):
+        event = Event(event_key=f"legacy-score-{index}", title="订单", status="complete",
+                      occurred_at=now)
+        session.add(event)
+        session.flush()
+        kwargs = {"event_id": event.id, "security_id": security.id, "status": "complete",
+                  "opportunity_score": 100,
+                  "impacts": {"5": {"direction": "bullish", "confidence": 0.8}}}
+        impact = EventSecurityImpact(**kwargs) if index == 0 else scored_impact(
+            **{**kwargs, "opportunity_score": 80}
+        )
+        session.add(impact)
+    session.commit()
+    session.refresh(security)
+    snapshot = aggregate_security(security, 5, now)
+    assert snapshot is not None and snapshot.score == 0 and snapshot.direction == "neutral"
+    assert snapshot.components["scoring_status"] == "blocked"
+    assert snapshot.components["scoring_rule_version"] == (
+        "mixed:evidence-core-max-v3+legacy-impact-unknown"
+    )
+    assert snapshot.components["scoring_blockers"]
+    assert old.score == 90 and old.components == {"decision_score": 90}
+    assert scoring_rule_version(old.components) == LEGACY_SCORING_VERSION
+
+
+def test_impact_scores_require_documented_dimensions_and_ignore_stored_composite() -> None:
+    impact = scored_impact(opportunity_score=80)
+    impact.opportunity_score = 100
+    assert impact_scoring(impact)["execution_score"] == 80
+    impact.research_inputs = {}
+    assert impact_scoring(impact)["execution_score"] is None
+    assert impact_scoring(impact)["scoring_status"] == "blocked"
+
+
+def test_legacy_complete_raw_analysis_can_be_rescored_without_mutation() -> None:
+    from .test_analysis import VALID_IMPACT_PAYLOAD
+
+    dimensions = {name: 5.0 for name in SCORE_WEIGHTS}
+    raw = {**VALID_IMPACT_PAYLOAD, **dimensions, "risk_penalty": 0}
+    impact = EventSecurityImpact(
+        **dimensions, risk_penalty=0, opportunity_score=100,
+        raw_response=json.dumps(raw), research_inputs={},
+    )
+    assert impact_scoring(impact)["execution_score"] == 80
+    assert impact_scoring(impact)["research_score"] == 100
+    assert impact.opportunity_score == 100 and impact.research_inputs == {}
+    del raw["demand_certainty"]
+    impact.raw_response = json.dumps(raw)
+    assert impact_scoring(impact)["execution_score"] is None
+
+
+def test_scoring_rule_change_creates_new_snapshot_without_mutating_old(session: Session) -> None:
+    security = session.scalar(select(Security).where(Security.symbol == "AAPL"))
+    assert security is not None
+    now = datetime(2026, 8, 3, 12, tzinfo=UTC)
+    event = Event(event_key="new-rule", title="订单", status="complete", occurred_at=now)
+    session.add(event)
+    session.flush()
+    session.add(scored_impact(
+        event_id=event.id, security_id=security.id, status="complete", opportunity_score=80,
+        impacts={"5": {"direction": "bullish", "confidence": 0.8}},
+    ))
+    old = SecuritySignalSnapshot(
+        security_id=security.id, horizon=5, as_of=now, score=64,
+        direction="bullish", confidence=0.8,
+        components={"research_score": 80, "decision_score": 64},
+    )
+    session.add(old)
+    session.commit()
+    created = rebuild_signal_snapshots(session, now + timedelta(minutes=1))
+    assert len(created) == 1
+    assert scoring_rule_version(created[0].components) == SCORING_VERSION
+    assert created[0].score == old.score == 64
+    assert old.components == {"research_score": 80, "decision_score": 64}
+    assert rebuild_signal_snapshots(session, now + timedelta(minutes=2)) == []

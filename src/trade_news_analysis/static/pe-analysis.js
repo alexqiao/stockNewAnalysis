@@ -17,7 +17,14 @@
       return {year_offset: Number(row.dataset.yearOffset), revenue_growth: revenueGrowth === null ? null : revenueGrowth / 100,
         net_income_growth: incomeGrowth === null ? null : incomeGrowth / 100, pe_low: value('pe_low'), pe_high: value('pe_high')};
     });
-    return {overrides, assumptions};
+    const body = {overrides, assumptions};
+    const financialInputs = root.querySelectorAll(
+      '[data-override="revenue"], [data-override="net_income"], [data-override="shares_outstanding"]'
+    );
+    if ([...financialInputs].some(input => input.value && input.value !== input.defaultValue)) {
+      body.override_basis = JSON.parse(root.querySelector('.pe-overrides').dataset.basis);
+    }
+    return body;
   }
   function setBusy(value, freeze) {
     busy = value; root.inert = value && freeze;

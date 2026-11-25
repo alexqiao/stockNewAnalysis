@@ -19,18 +19,24 @@ from trade_news_analysis.services.judgment import _signal_blockers
 from trade_news_analysis.services.scoring import (
     FRESHNESS_RULE_VERSION,
     LEGACY_FRESHNESS_RULE_VERSION,
+    SCORE_WEIGHTS,
     aggregate_security,
     rebuild_signal_snapshots,
+    scoring_inputs,
 )
 
 
 def security_with_event(market: str, occurred_at: datetime) -> Security:
+    dimensions = {name: 5.0 for name in SCORE_WEIGHTS}
+    dimensions.update(market_neglect=0, novelty_unpriced=0)
     security = Security(id=1, market=market, symbol="TEST", name="TEST")
     event = Event(id=1, event_key="freshness", title="新增订单", status="complete",
                   occurred_at=occurred_at, observed_demand="新增订单", demand_status="confirmed")
     security.impacts = [EventSecurityImpact(
         event=event, event_id=1, security_id=1, status="complete", is_current=True,
         opportunity_score=80, created_at=occurred_at,
+        **dimensions, risk_penalty=0,
+        research_inputs={"scoring": scoring_inputs(dimensions, 0)},
         impacts={str(h): {"direction": "bullish", "confidence": .8} for h in (1, 5, 20)},
     )]
     return security
@@ -144,4 +150,9 @@ def test_action_inputs_and_calibration_separate_freshness_versions(
     assert {group["freshness_rule_version"] for group in groups} == {
         LEGACY_FRESHNESS_RULE_VERSION, FRESHNESS_RULE_VERSION,
     }
-    assert all(group["independent_sample_count"] == 1 for group in groups)
+    counts = {
+        group["freshness_rule_version"]: group["independent_sample_count"] for group in groups
+    }
+    assert counts == {
+        LEGACY_FRESHNESS_RULE_VERSION: 1, FRESHNESS_RULE_VERSION: 0,
+    }

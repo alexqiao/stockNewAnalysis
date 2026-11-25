@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from email.message import Message
 from io import BytesIO
@@ -13,6 +15,7 @@ from trade_news_analysis.config import Settings
 from trade_news_analysis.services import x_posts
 from trade_news_analysis.services.x_posts import (
     BrowserPost,
+    PlaywrightXFetcher,
     PublicProfileXFetcher,
     ResilientXFetcher,
     XBrowserError,
@@ -194,6 +197,125 @@ def test_public_fetch_parses_html_and_uses_proxy(
     request = build.return_value.open.call_args.args[0]
     assert request.full_url == "https://x.com/example"
     assert not request.has_header("Cookie")
+
+
+def test_public_fetch_post_reads_only_the_requested_original(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings,
+) -> None:
+    identifier = "1855961006029328823"
+    body = f'''<article><a href="/example/status/{identifier}">1h</a>
+    <div class="whitespace-pre-wrap text-primary">Restored original text</div></article>'''
+    build = mock_opener(monkeypatch, HtmlResponse(body.encode()))
+
+    post = PublicProfileXFetcher(settings).fetch_post(f"https://x.com/example/status/{identifier}")
+
+    assert post.post_id == identifier
+    assert post.text == "Restored original text"
+    assert build.return_value.open.call_args.args[0].full_url == post.url
+
+
+def test_public_detail_rejects_same_id_under_different_author(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings,
+) -> None:
+    identifier = "1855961006029328823"
+    body = f'''<article><a href="/other/status/{identifier}">1h</a>
+    <div class="whitespace-pre-wrap text-primary">Other author</div></article>'''
+    mock_opener(monkeypatch, HtmlResponse(body.encode()))
+    with pytest.raises(XBrowserError, match="正文未能解析"):
+        PublicProfileXFetcher(settings).fetch_post(f"https://x.com/example/status/{identifier}")
+
+
+@pytest.mark.parametrize("mode", ["browser", "public"])
+def test_detail_fetch_respects_explicit_transport(settings: Settings, mode: str) -> None:
+    fetcher = ResilientXFetcher(settings.model_copy(update={"x_fetch_mode": mode}))
+    selected = Mock(return_value=sample_post())
+    other = Mock(side_effect=AssertionError("unexpected transport"))
+    fetcher.browser.fetch_post = selected if mode == "browser" else other  # type: ignore[method-assign]
+    fetcher.public.fetch_post = selected if mode == "public" else other  # type: ignore[method-assign]
+    assert fetcher.fetch_post(sample_post().url).text == "公司更新"
+    selected.assert_called_once_with(sample_post().url)
+    other.assert_not_called()
+
+
+def test_detail_auto_falls_back_after_browser_setup_failure(settings: Settings) -> None:
+    fetcher = ResilientXFetcher(settings.model_copy(update={"x_fetch_mode": "auto"}))
+    browser = Mock(side_effect=XBrowserError("auth", "登录失效"))
+    public = Mock(return_value=sample_post())
+    fetcher.browser.fetch_post = browser  # type: ignore[method-assign]
+    fetcher.public.fetch_post = public  # type: ignore[method-assign]
+    assert fetcher.fetch_post(sample_post().url).text == "公司更新"
+    assert fetcher.fetch_post(sample_post().url).text == "公司更新"
+    assert browser.call_count == 1 and public.call_count == 2
+
+
+@pytest.mark.parametrize("close_case", ["normal", "already_closed", "race"])
+def test_login_tolerates_only_confirmed_normal_window_closure(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, close_case: str,
+) -> None:
+    from playwright.sync_api import Error
+
+    page = Mock()
+    context = Mock(pages=[page])
+    callbacks: dict[str, Callable[..., None]] = {}
+    context.on.side_effect = lambda event, callback: callbacks.update({event: callback})
+    fetcher = PlaywrightXFetcher(settings)
+    monkeypatch.setattr(fetcher, "_playwright", lambda: lambda: nullcontext(object()))
+    monkeypatch.setattr(fetcher, "_context", lambda _playwright, **_kwargs: context)
+
+    def enter(_prompt: str) -> str:
+        if close_case == "already_closed":
+            callbacks["close"]()
+        return ""
+
+    def close() -> None:
+        if close_case == "race":
+            callbacks["close"]()
+            raise Error("Target page, context or browser has been closed")
+
+    monkeypatch.setattr("builtins.input", enter)
+    context.close.side_effect = close
+    fetcher.login()
+    assert context.close.call_count == (0 if close_case == "already_closed" else 1)
+
+
+@pytest.mark.parametrize("error_case", ["goto", "other_close", "unconfirmed_closed"])
+def test_login_does_not_swallow_unrelated_or_unconfirmed_errors(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, error_case: str,
+) -> None:
+    from playwright.sync_api import Error
+
+    page = Mock()
+    context = Mock(pages=[page])
+    callbacks: dict[str, Callable[..., None]] = {}
+    context.on.side_effect = lambda event, callback: callbacks.update({event: callback})
+    fetcher = PlaywrightXFetcher(settings)
+    monkeypatch.setattr(fetcher, "_playwright", lambda: lambda: nullcontext(object()))
+    monkeypatch.setattr(fetcher, "_context", lambda _playwright, **_kwargs: context)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "")
+    if error_case == "goto":
+        page.goto.side_effect = Error("navigation failed")
+    else:
+        def close() -> None:
+            if error_case == "other_close":
+                callbacks["close"]()
+                raise Error("storage failed")
+            raise Error("Target page, context or browser has been closed")
+        context.close.side_effect = close
+    with pytest.raises(Error):
+        fetcher.login()
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.org/example/status/123", "http://x.com/example/status/123",
+    "https://x.com/example", "https://x.com/example/status/123/photo/1",
+])
+def test_public_fetch_post_rejects_invalid_links_without_a_request(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, url: str,
+) -> None:
+    build = mock_opener(monkeypatch, HtmlResponse(b""))
+    with pytest.raises(XBrowserError, match="链接格式无效"):
+        PublicProfileXFetcher(settings).fetch_post(url)
+    build.assert_not_called()
 
 
 @pytest.mark.parametrize("body,content_type", [

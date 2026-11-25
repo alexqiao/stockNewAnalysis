@@ -10,7 +10,10 @@ from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup, Tag
 
 _STATUS_PATH = re.compile(r"/([A-Za-z0-9_]{1,15})/status/([0-9]{1,20})/?$")
-_BODY_SELECTOR = '[data-testid="tweetText"], div.whitespace-pre-wrap.text-text'
+_BODY_SELECTOR = (
+    '[data-testid="tweetText"], div.whitespace-pre-wrap.text-text, '
+    'div.whitespace-pre-wrap.text-primary'
+)
 _X_HOSTS = {"x.com", "twitter.com", "www.x.com", "www.twitter.com", "mobile.twitter.com"}
 _FUTURE_TOLERANCE = timedelta(minutes=5)
 # Twitter's archived IdWorker uses 12 sequence + 5 worker + 5 datacenter bits.
@@ -52,12 +55,28 @@ def _status(anchor: Tag) -> tuple[str, str] | None:
 
 
 def _body_nodes(article: Tag) -> list[Tag]:
-    candidates = article.select(_BODY_SELECTOR)
+    preferred = article.select(_BODY_SELECTOR)
+    preferred_ids = {id(node) for node in preferred}
+    candidates = list(article.select(f"{_BODY_SELECTOR}, div.whitespace-pre-wrap"))
+    candidates = [node for node in candidates if (
+        node.find_parent("article") is article
+        and _text(node).casefold() not in {"", "pinned", "已置顶", "置顶"}
+        and node.get("data-testid") != "User-Name"
+        and node.find_parent(attrs={"data-testid": "User-Name"}) is None
+        and not (
+            (anchor := node.find_parent("a", href=True)) is not None
+            and re.fullmatch(r"/[A-Za-z0-9_]{1,15}/?", str(anchor.get("href")))
+        )
+        and (id(node) in preferred_ids or not node.find("time"))
+        and not (
+            id(node) not in preferred_ids
+            and any(id(child) in preferred_ids for child in node.descendants)
+        )
+    )]
     candidate_ids = {id(node) for node in candidates}
     return [
         node for node in candidates
-        if node.find_parent("article") is article and node.get_text(strip=True)
-        and not any(id(parent) in candidate_ids for parent in node.parents)
+        if not any(id(parent) in candidate_ids for parent in node.parents)
     ]
 
 
@@ -67,6 +86,13 @@ def _status_anchors(article: Tag) -> list[Tag]:
         anchor for anchor in article.select("a[href]")
         if anchor.find_parent("article") is article and _status(anchor)
         and not any(body is anchor or body in anchor.parents for body in bodies)
+        and not any(
+            isinstance(parent, Tag) and (
+                "group/controls" in (parent.get("class") or [])
+                or {"snap-x", "overflow-x-auto"}.issubset(parent.get("class") or [])
+            )
+            for parent in anchor.parents
+        )
     ]
 
 
@@ -74,7 +100,7 @@ def _text(node: Tag | None) -> str:
     if node is None:
         return ""
     fragment = BeautifulSoup(str(node), "html.parser")
-    for control in fragment.select("button, script, style"):
+    for control in fragment.select('button, [role="button"], script, style'):
         control.decompose()
     for br in fragment.select("br"):
         br.replace_with("\n")
@@ -103,14 +129,31 @@ def _published_at(anchor: Tag, post_id: str, now: datetime) -> datetime | None:
 
 
 def _truncated(article: Tag, body: Tag | None) -> bool:
-    if article.select_one('a[href*="/superfollows/subscribe"]'):
+    if _subscription_locked(article):
         return True
     if body is None:
         return False
     classes = str(body.get("class", ""))
     return "mask-" in classes or any(
-        button.get_text(strip=True).casefold() in {"show more", "显示更多", "顯示更多"}
-        for button in body.select("button")
+        button.get_text(strip=True).casefold() in {
+            "show more", "read more", "显示更多", "顯示更多", "展开", "查看更多"
+        }
+        for button in body.select('button, [role="button"]')
+    )
+
+
+def _subscription_locked(article: Tag) -> bool:
+    links = [node for node in article.select('a[href*="/superfollows/subscribe"]')
+             if node.find_parent("article") is article]
+    if not links:
+        return False
+    own_text = " ".join(str(node) for node in article.find_all(string=True)
+                        if node.find_parent("article") is article).casefold()
+    return any("mask-" in str(node.get("class", "")) for node in _body_nodes(article)) or any(
+        phrase in own_text for phrase in (
+            "subscribe to unlock", "subscribe to view", "subscribers only",
+            "订阅以解锁", "订阅后查看", "訂閱以解鎖", "訂閱後查看",
+        )
     )
 
 
@@ -144,7 +187,10 @@ def _parse_article(article: Tag, handle: str, now: datetime) -> dict[str, Any] |
     anchors = _status_anchors(article)
     if not anchors:
         return None
-    anchor = next((item for item in anchors if item.find("time")), anchors[0])
+    canonical_anchor = next(
+        (item for item in anchors if item.get("aria-current") == "page"), anchors[0]
+    )
+    anchor = next((item for item in anchors if item.find("time")), canonical_anchor)
     status = _status(anchor)
     if status is None:
         return None
@@ -182,6 +228,9 @@ def _parse_article(article: Tag, handle: str, now: datetime) -> dict[str, Any] |
     ):
         node = article.select_one(f'[data-testid="{test_id}"], [aria-label="{label}"]')
         metrics[key] = node.get_text(strip=True) if node else ""
+    quoted_text = _text(quote_body) if quote else ""
+    main_locked = _subscription_locked(article)
+    quote_locked = nested_quote is not None and _subscription_locked(nested_quote)
     return {
         "url": f"https://x.com/{author}/status/{post_id}",
         "post_type": post_type,
@@ -189,15 +238,29 @@ def _parse_article(article: Tag, handle: str, now: datetime) -> dict[str, Any] |
         "published_at": published_at.isoformat(),
         "quoted_post_id": quote[1] if quote else None,
         "quoted_author_handle": quote[0] if quote else None,
-        "quoted_text": _text(quote_body) if quote else "",
+        "quoted_text": quoted_text,
+        "content_missing": not text and not quoted_text,
         "external_links": external_links,
         "media": media,
         "public_metrics": metrics,
         "collection_method": "public_profile",
+        "content_access": (
+            "subscription_required" if main_locked or quote_locked else "unknown"
+        ),
+        "content_access_scope": (
+            "both" if main_locked and quote_locked else "quote" if quote_locked else "main"
+        ),
         "is_truncated": _truncated(article, body) or _truncated(
             nested_quote if nested_quote is not None else article, quote_body
         ),
     }
+
+
+def _content_quality(payload: dict[str, Any]) -> tuple[bool, bool, int]:
+    return (
+        bool(payload["text"] or payload["quoted_text"]), not payload["is_truncated"],
+        len(payload["text"]) + len(payload["quoted_text"]),
+    )
 
 
 def parse_public_profile(html: str, handle: str) -> list[dict[str, Any]]:
@@ -211,7 +274,9 @@ def parse_public_profile(html: str, handle: str) -> list[dict[str, Any]]:
         if article.find_parent("article") is not None:
             continue
         if payload := _parse_article(article, handle, now):
-            posts[payload["url"]] = payload
+            previous = posts.get(payload["url"])
+            if previous is None or _content_quality(payload) >= _content_quality(previous):
+                posts[payload["url"]] = payload
     if not posts:
         check_profile_availability(html)
         raise ValueError("X 公开页面没有可解析的帖子；可能需要登录或页面结构已变化")

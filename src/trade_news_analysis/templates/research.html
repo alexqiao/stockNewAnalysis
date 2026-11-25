@@ -1,5 +1,7 @@
 {% extends "base.html" %}
 {% from "_workflow.html" import claims_panel %}
+{% from "_company_research.html" import company_panel %}
+{% from "_fact_verification.html" import verification_panel %}
 {% set calendar_status_labels = {'scheduled': '已安排', 'confirmed': '已确认', 'estimated': '预计', 'provider_reported': '提供方披露', 'reported': '已公布', 'released': '已公布', 'completed': '已完成', 'cancelled': '已取消'} %}
 {% set precision_labels = {'date': '仅日期', 'datetime': '精确时间', 'bmo': '盘前', 'amc': '盘后', 'dmh': '盘中'} %}
 {% set source_labels = {'sec': 'SEC 官方披露', 'sec_companyfacts': 'SEC 财务事实', 'sec_submissions': 'SEC 申报记录', 'sec_attachments': 'SEC 财报附件', 'finnhub': 'Finnhub 公司日历', 'finnhub_earnings': 'Finnhub 财报日历', 'finnhub_dividend': 'Finnhub 分红日历', 'tushare': 'Tushare 公司数据', 'tushare_disclosure_date': 'Tushare 披露日历', 'tushare_dividend': 'Tushare 分红日历', 'tushare_fina_indicator': 'Tushare 财务指标', 'bls_calendar': 'BLS 官方日历', 'bls_actual': 'BLS 官方实测值', 'fomc_calendar': '美联储会议日历', 'manual_official': '人工登记的官方原文', 'hkex_public': '港交所披露易'} %}
@@ -32,7 +34,9 @@
   <p id="research-message" role="status" class="notice hidden"></p>
 </section>
 <form class="filters" method="get"><label>研究标的<select name="security_id">{% for item in securities %}<option value="{{ item.id }}" {% if item.id == selected %}selected{% endif %}>{{ item.name }} · {{ item.symbol }}</option>{% endfor %}</select></label><button class="secondary">查看</button>{% if selected %}<a href="/securities/{{ selected }}">回到买卖条件与行动项 →</a>{% endif %}</form>
+{{ verification_panel(verification, selected) }}
 {% if research %}
+{{ company_panel(research.company_research, selected) }}
 {% set data = research.data %}{% set market = research.market %}{% set risk = research.risk %}
 {% set record_counts = data.get('record_counts', {}) %}
 <section class="analysis-panel" id="calendar"><h2>事件日历与改期记录</h2>
@@ -83,12 +87,14 @@
 </section>
 <section class="analysis-panel" id="risk"><h2>仓位与风险预算</h2><p>已自动填入起始参数，可直接使用或按需修改。已有设置优先；清空某项并保存可恢复自动填入。比例采用 0–1，例如 5% 填 0.05；成本单位为单边基点（1 基点 = 0.01%）。</p>
 {% if risk.position_review %}{% for alert in risk.position_review.alerts %}<div class="notice"><strong>{{ alert.title }}</strong><p>{{ alert.detail }}</p></div>{% endfor %}{% endif %}
-<p class="muted">标注“默认”的数值是测算假设；自动失效价随报价变化，手动修改后固定。行业仓位和交易单位取自已有资料，缺失项会单独提示。</p>
+<p class="muted">标注“默认”的数值是测算假设。真实失效价需明确设置并保存；下跌压力测试随报价更新，不作为退出触发条件。行业仓位和交易单位取自已有资料，缺失项会单独提示。</p>
+{% if risk.stress_test and risk.stress_test.scenario_price is not none %}<div class="notice" data-stress-test><strong>下跌压力测试 · 非退出触发条件</strong><p>参考价 {{ risk.stress_test.reference_price }}，假设下跌 10% 至 {{ risk.stress_test.scenario_price }} {{ risk.stress_test.currency }}。{% if risk.stress_test.estimated_loss is not none %}持仓情景损失 {{ '%.2f'|format(risk.stress_test.estimated_loss) }} {{ risk.stress_test.currency }}。{% endif %}{% if risk.stress_test.loss_pct_of_portfolio is not none %}占组合 {{ '%.2f%%'|format(risk.stress_test.loss_pct_of_portfolio * 100) }}。{% endif %}</p><p class="muted">{{ risk.stress_test.note }}</p></div>{% endif %}
 {% set broker = research.risk_inputs.holdings_source %}
 {% if broker.active %}<p class="muted" data-holdings-note>{{ broker.note }} 账户：{{ broker.account_label }}。<a href="/watchlist#holdings-panel">更新持仓</a>；以下个人约束仍可编辑。</p>{% endif %}
 {% set portfolio = research.risk_inputs.portfolio %}{% set security_risk = research.risk_inputs.security %}
-<form class="research-form" data-method="PUT" data-endpoint="/api/v1/research/portfolio"><h3>组合</h3>{% for key,label in [('total_value','总资产'),('available_cash','可用现金')] %}<label>{{ label }}<input name="{{ key }}" type="number" step="any" min="0" value="{{ portfolio.get(key) if portfolio.get(key) is not none else '' }}" {% if broker.active %}disabled{% endif %}></label>{% endfor %}<label>资产币种<input name="currency" placeholder="USD / CNY / HKD" value="{{ portfolio.currency or '' }}" {% if broker.active %}disabled{% endif %}></label><button class="secondary" {% if broker.active %}disabled{% endif %}>保存组合</button><p role="status"></p></form>
-<form class="research-form" data-risk-defaults="true" data-method="PUT" data-endpoint="/api/v1/research/securities/{{ selected }}/risk"><h3>当前标的</h3>
+{% if broker.active %}<p class="muted" data-cash-source>可用现金取券商已结算现金与可用资金的较小值；任一字段缺失时保持未知，现金余额或融资额度不能替代。请<a href="/watchlist#holdings-panel">同步真实持仓并核对资金缺口</a>；券商持仓与组合资产在此只读。</p>{% endif %}
+<form id="risk-portfolio" class="research-form" data-method="PUT" data-endpoint="/api/v1/research/portfolio"><h3>组合</h3>{% for key,label in [('total_value','总资产'),('available_cash','可用现金')] %}<label>{{ label }}<input name="{{ key }}" type="number" step="any" min="0" value="{{ portfolio.get(key) if portfolio.get(key) is not none else '' }}" {% if broker.active %}disabled{% endif %}></label>{% endfor %}<label>资产币种<input name="currency" placeholder="USD / CNY / HKD" value="{{ portfolio.currency or '' }}" {% if broker.active %}disabled{% endif %}></label><button class="secondary" {% if broker.active %}disabled{% endif %}>保存组合</button><p role="status"></p></form>
+<form id="risk-security" class="research-form" data-risk-defaults="true" data-method="PUT" data-endpoint="/api/v1/research/securities/{{ selected }}/risk"><h3>当前标的</h3>
 {% set field_sources = research.risk_inputs.field_sources %}
 {% for key,label in [('current_weight','当前持仓比例'),('current_quantity','实际持股数量'),('average_cost','平均成本'),('max_weight','单股仓位上限'),('risk_budget_pct','该股最大损失占组合比例'),('stop_price','判断失效价格'),('sector_limit_pct','行业仓位上限'),('sector_current_weight','当前全组合行业仓位'),('lot_size','每手股数'),('max_participation_pct','最多占日均成交量比例'),('fee_bps','单边手续费基点'),('slippage_bps','单边滑点基点')] %}
 {% set readonly = broker.active and key in ['current_weight', 'current_quantity', 'average_cost'] %}
@@ -97,7 +103,25 @@
 {% for key,label,placeholder in [('benchmark_market','行业基准市场','US / A / HK'),('benchmark_symbol','行业基准代码','自动匹配行业，可修改'),('benchmark_currency','行业基准币种','USD / CNY / HKD'),('benchmark_label','选择该基准的理由','例如主营业务对应行业 ETF')] %}
 <label>{{ label }}<input name="{{ key }}" value="{{ security_risk.get(key) or '' }}" placeholder="{{ placeholder }}" aria-describedby="risk-note-{{ key }}"><small class="muted" id="risk-note-{{ key }}" data-source="{{ field_sources[key].kind }}">{{ field_sources[key].note }}</small></label>
 {% endfor %}<button class="secondary">保存修改</button><p role="status"></p></form>
-{% if risk.blockers %}<details open><summary>数量测算还缺什么</summary><ul>{% for blocker in risk.blockers %}<li>{{ blocker }}</li>{% endfor %}</ul></details>{% else %}<div class="metric-grid"><div class="metric"><span>新增股数上限</span><strong>{{ risk.max_buy_quantity }}</strong></div><div class="metric"><span>需减少股数</span><strong>{{ risk.required_reduce_quantity }}</strong></div></div>{% endif %}<p class="muted">{{ risk.note }}</p>
+{% set operations = risk.get('operation_readiness') or {} %}
+{% set buy = operations.get('buy') or {'ready': risk.status in ['ready', 'stop_triggered'], 'blockers': risk.blockers} %}
+{% set reduce = operations.get('reduce') or {'ready': risk.status in ['ready', 'stop_triggered'], 'blockers': risk.blockers} %}
+<div data-risk-operation="buy" aria-labelledby="risk-buy-title">
+  <h3 id="risk-buy-title">新增仓位测算</h3>
+  {% if buy.ready and risk.get('max_buy_quantity') is not none %}
+  <div class="metric-grid"><div class="metric"><span>新增股数上限</span><strong data-risk-quantity="buy">{{ '%g'|format(risk.max_buy_quantity) }}</strong></div></div>
+  {% if risk.max_buy_quantity == 0 %}<p class="muted">资料齐备；当前资金、仓位或风险约束下，没有新增股数空间。</p>{% endif %}
+  {% else %}<details open><summary>新增仓位数量尚不可测算</summary><ul>{% for blocker in buy.blockers %}<li>{{ blocker }}</li>{% else %}<li>数量结果尚未生成，请刷新页面后重新核对。</li>{% endfor %}</ul></details>{% endif %}
+</div>
+<div data-risk-operation="reduce" aria-labelledby="risk-reduce-title">
+  <h3 id="risk-reduce-title">减仓测算</h3>
+  {% if reduce.ready and risk.get('required_reduce_quantity') is not none %}
+  <div class="metric-grid"><div class="metric"><span>按当前风险上限需减少股数</span><strong data-risk-quantity="reduce">{{ '%g'|format(risk.required_reduce_quantity) }}</strong></div><div class="metric"><span>当前量能允许减少股数</span><strong data-risk-quantity="reduce-now">{{ '%g'|format(risk.max_reduce_quantity_now) if risk.get('max_reduce_quantity_now') is not none else '未知' }}</strong></div></div>
+  <p class="muted">{% if not buy.ready %}减仓测算资料齐备，新增仓位的资金缺口不会隐藏此结果。{% endif %}{% if risk.required_reduce_quantity == 0 %}按当前风险上限无需减仓。{% endif %}实际执行前仍需核对实时价格、可成交量和所用风险参数。</p>
+  {% else %}<details open><summary>减仓数量尚不可测算</summary><ul>{% for blocker in reduce.blockers %}<li>{{ blocker }}</li>{% else %}<li>数量结果尚未生成，请刷新页面后重新核对。</li>{% endfor %}</ul></details>{% endif %}
+</div>
+{% if buy.blockers or reduce.blockers %}<p class="muted" data-risk-recovery>{% if broker.active %}持仓或券商资金缺口：<a href="/watchlist#holdings-panel">同步真实持仓</a>。{% else %}组合资金缺口：<a href="#risk-portfolio">填写组合资料并保存</a>。{% endif %}行业敞口、持股数量或风险参数缺口：<a href="#risk-security">核对当前标的资料</a>{% if broker.active %}（实际股数、比例与成本仍须通过券商同步）{% endif %}。报价或量能缺口：<a href="#market">查看行情缺口</a>，再使用页面顶部的“刷新已有与官方来源”。</p>{% endif %}
+<p class="muted">{{ risk.note }}</p>
 </section>
 <section class="analysis-panel" id="coverage"><h2>来源覆盖与可用权限</h2>
 <p>{% for status,label in source_status_labels.items() %}{% set count = data.source_health|selectattr('status','equalto',status)|list|length %}{% if count %}<span class="calibration-stat">{{ label }} {{ count }} 项</span>{% endif %}{% endfor %}</p>
@@ -115,7 +139,7 @@
 {{ claims_panel(all_claims) }}
 <div class="actions"><a href="{{ claims_first_url }}">回到第一页</a>{% if claims_next_url %}<a href="{{ claims_next_url }}">下一页 →</a>{% endif %}</div>
 </section>
-<section class="analysis-panel" id="calibration"><h2>按版本验证行动结果</h2><p>未来结果达到对应交易日后才纳入。无足够样本时保留“未知”，模型置信度不显示为胜率。</p><div id="calibration-content"></div><script type="application/json" id="calibration-data">{{ calibration|tojson }}</script><a href="/metrics">查看原信号验证对照 →</a></section>
+<section class="analysis-panel" id="calibration"><h2>按版本验证方向与风险数量情景</h2><p>同一股票、同一实际收益窗口只保留首次判断，再按版本分组。至少达到 30 个独立窗口和 10 个不同入场日期才展示统计；无足够样本时保留“未知”，模型置信度不显示为胜率。</p><p class="notice" data-counterfactual-scope>方向指标检验事件判断；风险数量情景另与保持原持仓和现金比较。买入上限及风险约束减仓量都不是交易指令或成交记录，情景收益不能替代动作有效性或胜率。固定窗口只模拟入场时一次调整及其费用和滑点，不模拟盘中止损、后续调仓或期末强制卖出。等待或持有与基线相同，不计作成功交易；缺少冻结输入或股数口径不清时明确不可评估。</p><div id="calibration-content"></div><script type="application/json" id="calibration-data">{{ calibration|tojson }}</script><a href="/metrics">查看多空各组的原信号验证对照 →</a></section>
 </div>
 {% endblock %}
-{% block scripts %}<script src="/static/research.js?v={{ asset_version }}" defer></script>{% endblock %}
+{% block scripts %}<script src="/static/company-research.js?v={{ asset_version }}" defer></script><script src="/static/research.js?v={{ asset_version }}" defer></script>{% endblock %}

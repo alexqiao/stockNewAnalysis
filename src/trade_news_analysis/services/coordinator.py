@@ -6,16 +6,19 @@ import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from ..config import Settings
 from ..db import SessionFactory
 from ..models import Event, EventSecurityImpact, IngestionRun, Security, Watchlist, utc_now
-from .analysis import MAX_ANALYSIS_ATTEMPTS, EventAnalyzer
+from .analysis import EventAnalyzer, pending_analysis_predicate
+from .analysis_window import event_news_window
 from .evaluation import OutcomeEvaluator
 from .ingestion import IngestionService, SourceFactory
+from .llm_budget import LLMBudgetError
 from .scoring import rebuild_signal_snapshots
 from .telegram import TelegramCommandService, TelegramDigestService
 from .x_posts import XIngestionService
@@ -95,15 +98,57 @@ class PipelineCoordinator:
         self._research_future: Future[dict[str, Any]] | None = None
         self._analysis_retry_future: Future[int] | None = None
         self._analysis_future: Future[None] | None = None
+        self._recovery_future: Future[None] | None = None
         self._evaluation_future: Future[int] | None = None
         self._cached_research_future: Future[None] | None = None
         self._daily_bars_future: Future[dict[str, Any]] | None = None
         self._daily_bars_job: _DailyBarJob | None = None
         self._shutting_down = False
+        self._analysis_activity: dict[int, dict[str, Any]] = {}
+
+    def analysis_activity(self, event_ids: list[int]) -> dict[int, dict[str, Any]]:
+        """Report only work actually submitted in this process or a durable active batch."""
+        from ..recovery_models import AnalysisRecoveryBatch, AnalysisRecoveryItem
+
+        if not event_ids:
+            return {}
+        with self._lock:
+            active = {
+                identifier: dict(value)
+                for identifier, value in self._analysis_activity.items() if identifier in event_ids
+            }
+        with self.session_factory() as session:
+            rows = session.execute(select(
+                AnalysisRecoveryItem.event_id, AnalysisRecoveryItem.status,
+                AnalysisRecoveryBatch.id, AnalysisRecoveryBatch.counts,
+            ).join(AnalysisRecoveryBatch).where(
+                AnalysisRecoveryItem.event_id.in_(event_ids),
+                AnalysisRecoveryItem.status.in_(["queued", "running"]),
+                AnalysisRecoveryBatch.active_slot == 1,
+                AnalysisRecoveryBatch.status.in_(["queued", "running"]),
+            ))
+            durable = {row.event_id: {"status": row.status, "kind": (row.counts or {}).get(
+                "mode", "failed"), "batch_id": row.id} for row in rows}
+        return {**durable, **active}
+
+    def _analysis_started(self, event: Event, *, kind: str = "automatic") -> None:
+        with self._lock:
+            self._analysis_activity[event.id] = {"status": "running", "kind": kind}
+
+    def _analysis_finished(self, event: Event) -> None:
+        with self._lock:
+            self._analysis_activity.pop(event.id, None)
+
+    def _analyze_pending(self, session: Session) -> int:
+        return self.analyzer.analyze_pending(
+            session, on_event_start=self._analysis_started,
+            on_event_finish=self._analysis_finished,
+        )
 
     def recover_interrupted(self) -> None:
         """Close abandoned runs once, before this single-worker app starts jobs."""
         from ..daily_bar_models import DailyBarSyncState
+        from .analysis_recovery import recover_interrupted_recoveries
 
         with self.session_factory() as session:
             for run in session.scalars(
@@ -120,7 +165,9 @@ class PipelineCoordinator:
                 state.error = "应用重启，等待重新同步"
                 state.error_kind = "interrupted"
                 state.next_retry_at = None
+            recover_interrupted_recoveries(session)
             session.commit()
+        self.dispatch_analysis_recovery()
 
     def _phase(self, run_id: int, phase: str) -> None:
         with self.session_factory() as session:
@@ -253,14 +300,20 @@ class PipelineCoordinator:
                 self.session_factory, security_ids,
             )
             updated = report["updated_security_ids"]
+            captured: dict[str, Any] = {}
             if updated:
                 self._phase(run_id, "snapshots")
                 with self.session_factory() as session:
-                    capture_research_state(session, self.settings, updated)
+                    captured = capture_research_state(session, self.settings, updated)
                     session.commit()
-            self._finish_run(run_id, summary={"updated": len(updated),
-                                              "skipped": report["skipped"]})
+            self._finish_run(run_id, summary={
+                "updated": len(updated), "skipped": report["skipped"],
+                "snapshots": captured.get("snapshots", 0),
+                "deadline_unavailable": captured.get("deadline_unavailable", 0),
+                "deadline_diagnostics": captured.get("deadline_diagnostics", []),
+            })
         except Exception as exc:
+            logger.exception("Cached research run %s failed", run_id)
             self._finish_run(run_id, status="failed", errors=[
                 f"缓存研究重算失败：{type(exc).__name__}，保留已有研究快照"
             ])
@@ -335,6 +388,8 @@ class PipelineCoordinator:
                 "evaluation_completed": outcomes.get("completed", 0),
                 "evaluation_pending": outcomes.get("pending", 0),
                 "reanalysis_required": len(invalidated),
+                "deadline_unavailable": captured.get("deadline_unavailable", 0),
+                "deadline_diagnostics": captured.get("deadline_diagnostics", []),
             }, errors=[f"{item.get('source', '研究来源')}：{item.get('status', 'unavailable')}"
                        for item in source_failures] + [
                 f"证券 #{item.get('security_id', '?')}：行情资料未齐备"
@@ -382,17 +437,22 @@ class PipelineCoordinator:
             processed_ids: list[int] = []
             self._phase(run_id, "analysis")
             with self.session_factory() as session:
+                from .fact_verification import auto_verify_event_timings
+
+                auto_verify_event_timings(session)
+                session.commit()
                 if self.settings.auto_analyze:
-                    analyzed = self.analyzer.analyze_pending(session)
+                    analyzed = self._analyze_pending(session)
                     processed_ids = getattr(self.analyzer, "last_processed_event_ids", [])
                 rebuild_signal_snapshots(session)
                 session.commit()
             self._phase(run_id, "snapshots")
+            captured: dict[str, Any] = {}
             with self.session_factory() as session:
                 if self.settings.research_refresh_enabled:
                     from .research_cycle import capture_research_state
 
-                    capture_research_state(session, self.settings)
+                    captured = capture_research_state(session, self.settings)
                     session.commit()
             self._phase(run_id, "evaluation")
             with self.session_factory() as session:
@@ -414,6 +474,9 @@ class PipelineCoordinator:
                 session.commit()
             self._finish_run(run_id, summary={
                 "analyzed": analyzed, "evaluated": evaluated, "failed": failures or 0,
+                "snapshots": captured.get("snapshots", 0),
+                "deadline_unavailable": captured.get("deadline_unavailable", 0),
+                "deadline_diagnostics": captured.get("deadline_diagnostics", []),
             }, errors=[f"{failures} 个事件未完整分析，请查看错误或重试状态"] if failures else [])
         except Exception as exc:
             logger.exception("Pipeline run %s failed", run_id)
@@ -467,8 +530,13 @@ class PipelineCoordinator:
             if self.settings.auto_analyze and queued_events:
                 for event_id in sorted(queued_events):
                     event = session.get(Event, event_id)
-                    if event is not None and event.status in {"pending", "unavailable"}:
-                        self.analyzer.analyze_event(session, event)
+                    if event is not None and event.status in {"pending", "unavailable"} \
+                            and event_news_window(event)["eligible"]:
+                        self._analysis_started(event)
+                        try:
+                            self.analyzer.analyze_event(session, event)
+                        finally:
+                            self._analysis_finished(event)
             rebuild_signal_snapshots(session)
             if self.settings.research_refresh_enabled:
                 from .research_cycle import capture_research_state
@@ -485,18 +553,137 @@ class PipelineCoordinator:
         with self._lock:
             if self.busy:
                 raise PipelineBusyError("已有任务正在运行，请稍后重新分析")
+            self._analysis_activity[event_id] = {"status": "queued", "kind": "manual"}
             self._analysis_future = self.executor.submit(self._execute_analysis, event_id)
             return self._analysis_future
 
-    def submit_analysis_retry(self) -> Future[int] | None:
+    def submit_analysis_recovery(
+        self, selections: list[dict[str, int]], *, idempotency_key: str, max_events: int = 20,
+        mode: Literal["failed", "recent_stale"] = "failed",
+    ) -> dict[str, Any]:
+        from .analysis_recovery import create_analysis_recovery, recovery_batch_payload
+
+        with self._lock:
+            if self._shutting_down:
+                raise PipelineBusyError("服务正在关闭，请重启后提交恢复批次")
+            with self.session_factory() as session:
+                batch = create_analysis_recovery(
+                    session, selections, idempotency_key=idempotency_key, max_events=max_events,
+                    mode=mode,
+                )
+                session.commit()
+                batch_id = batch.id
+            self._dispatch_analysis_recovery_locked()
+            with self.session_factory() as session:
+                from ..recovery_models import AnalysisRecoveryBatch
+
+                saved = session.get(AnalysisRecoveryBatch, batch_id)
+                assert saved is not None
+                return recovery_batch_payload(session, saved)
+
+    def resume_analysis_recovery(self, batch_id: int) -> dict[str, Any]:
+        from .analysis_recovery import recovery_batch_payload, resume_analysis_recovery
+
+        with self._lock:
+            if self._shutting_down:
+                raise PipelineBusyError("服务正在关闭，请重启后继续恢复批次")
+            with self.session_factory() as session:
+                resume_analysis_recovery(session, batch_id)
+                session.commit()
+            self._dispatch_analysis_recovery_locked()
+            with self.session_factory() as session:
+                from ..recovery_models import AnalysisRecoveryBatch
+
+                saved = session.get(AnalysisRecoveryBatch, batch_id)
+                assert saved is not None
+                return recovery_batch_payload(session, saved)
+
+    def dispatch_analysis_recovery(self) -> Future[None] | None:
+        with self._lock:
+            return self._dispatch_analysis_recovery_locked()
+
+    def _dispatch_analysis_recovery_locked(self) -> Future[None] | None:
+        from ..recovery_models import AnalysisRecoveryBatch
+        from .analysis_recovery import analyzer_available, recovery_requires_model
+
+        if self._shutting_down:
+            return None
+        if self._recovery_future and not self._recovery_future.done():
+            return self._recovery_future
+        with self.session_factory() as session:
+            batch = session.scalar(select(AnalysisRecoveryBatch).where(
+                AnalysisRecoveryBatch.active_slot == 1,
+                AnalysisRecoveryBatch.status.in_(["queued", "pending_model"]),
+            ).order_by(AnalysisRecoveryBatch.id).limit(1))
+            if batch is None:
+                return None
+            if recovery_requires_model(session, batch.id) and not analyzer_available(self.analyzer):
+                batch.status = "pending_model"
+                batch.error = "LLM 未配置，批次已保存，配置后可继续"
+                session.commit()
+                return None
+            batch.status, batch.error = "queued", None
+            session.commit()
+            batch_id = batch.id
+        # The same single-worker executor queues behind existing work, even without a scheduler.
+        self._recovery_future = self.executor.submit(self._execute_analysis_recovery, batch_id)
+        return self._recovery_future
+
+    def _execute_analysis_recovery(self, batch_id: int) -> None:
+        from .analysis_recovery import run_analysis_recovery
+
+        def refresh(session: Session) -> None:
+            rebuild_signal_snapshots(session)
+            if self.settings.research_refresh_enabled:
+                from .research_cycle import capture_research_state
+
+                capture_research_state(session, self.settings)
+
+        run_analysis_recovery(self.session_factory, self.analyzer, batch_id, refresh)
+
+    def submit_verified_analyses(self, event_ids: list[int]) -> Future[None]:
         with self._lock:
             if self.busy:
-                raise PipelineBusyError("已有任务正在运行，稍后重试分析")
+                raise PipelineBusyError("已有任务正在运行，请稍后重评已核验事件")
+            identifiers = list(dict.fromkeys(event_ids))
+            for event_id in identifiers:
+                self._analysis_activity[event_id] = {"status": "queued", "kind": "manual"}
+            self._analysis_future = self.executor.submit(
+                self._execute_verified_analyses, identifiers,
+            )
+            return self._analysis_future
+
+    def _execute_verified_analyses(self, event_ids: list[int]) -> None:
+        failed = 0
+        try:
+            for event_id in event_ids:
+                try:
+                    self._execute_analysis(event_id)
+                except LLMBudgetError:
+                    raise
+                except Exception as exc:
+                    failed += 1
+                    logger.error("verified_analysis_failed event_id=%s error_type=%s",
+                                 event_id, type(exc).__name__)
+        finally:
+            with self._lock:
+                for event_id in event_ids:
+                    self._analysis_activity.pop(event_id, None)
+        if failed:
+            raise RuntimeError(f"{failed} 个已核验事件未完成重评，请查看事件状态后重试")
+
+    def submit_analysis_retry(self) -> Future[int] | None:
+        with self._lock:
+            if self._shutting_down:
+                raise PipelineBusyError("服务正在关闭")
+            if self._analysis_retry_future and not self._analysis_retry_future.done():
+                return self._analysis_retry_future
             with self.session_factory() as session:
+                configured = bool(self.settings.llm_configured or getattr(
+                    self.analyzer, "_completion", None,
+                ))
                 due = session.scalar(select(Event.id).where(
-                    Event.status.in_(["partial", "error"]),
-                    Event.analysis_attempts < MAX_ANALYSIS_ATTEMPTS,
-                    Event.analysis_next_retry_at <= utc_now(),
+                    pending_analysis_predicate(configured),
                 ).limit(1))
             if due is None:
                 return None
@@ -505,22 +692,34 @@ class PipelineCoordinator:
 
     def _execute_analysis_retries(self) -> int:
         with self.session_factory() as session:
-            count = self.analyzer.analyze_pending(session)
+            count = self._analyze_pending(session)
             if count:
                 rebuild_signal_snapshots(session)
                 if self.settings.research_refresh_enabled:
                     from .research_cycle import capture_research_state
 
                     capture_research_state(session, self.settings)
-                    session.commit()
+                session.commit()
             return count
 
     def _execute_analysis(self, event_id: int) -> None:
-        with self.session_factory() as session:
-            event = session.get(Event, event_id)
-            if event:
-                self.analyzer.analyze_event(session, event)
-                rebuild_signal_snapshots(session)
+        try:
+            with self.session_factory() as session:
+                event = session.get(Event, event_id)
+                if event and (event_news_window(event)["eligible"] or not any(
+                    link.article.analysis_eligible for link in event.article_links
+                )):
+                    self._analysis_started(event, kind="manual")
+                    self.analyzer.analyze_event(session, event)
+                    rebuild_signal_snapshots(session)
+                    if self.settings.research_refresh_enabled:
+                        from .research_cycle import capture_research_state
+
+                        capture_research_state(session, self.settings)
+                    session.commit()
+        finally:
+            with self._lock:
+                self._analysis_activity.pop(event_id, None)
 
     def submit_evaluation(self) -> Future[int]:
         with self._lock:
@@ -583,11 +782,12 @@ class PipelineCoordinator:
         research_busy = bool(self._research_future and not self._research_future.done())
         retry_busy = bool(self._analysis_retry_future and not self._analysis_retry_future.done())
         analysis_busy = bool(self._analysis_future and not self._analysis_future.done())
+        recovery_busy = bool(self._recovery_future and not self._recovery_future.done())
         evaluation_busy = bool(self._evaluation_future and not self._evaluation_future.done())
         cached_busy = bool(self._cached_research_future and not self._cached_research_future.done())
         return (
             self._shutting_down or pipeline_busy or x_busy or research_busy or retry_busy
-            or analysis_busy or evaluation_busy or cached_busy
+            or analysis_busy or recovery_busy or evaluation_busy or cached_busy
         )
 
     def shutdown(self) -> None:

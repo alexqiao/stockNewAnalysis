@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
 
@@ -109,3 +110,18 @@ def test_url_and_story_similarity() -> None:
         >= 0.85
     )
     assert title_similarity("朱雀三号成功完成火箭回收", "朱雀三号成功完成火箭回收！") == 1
+    assert title_similarity("2026 Αθήνα", "2026 Μόσχα") < 0.72
+
+
+def test_url_less_fingerprint_uses_unicode_full_time_and_content() -> None:
+    at = datetime(2026, 8, 20, 13, tzinfo=UTC)
+    item = NormalizedArticle("通讯社", "宁德时代宣布扩建工厂", "首发", "", at)
+    assert item.fingerprint != replace(item, title="工商银行下调存款利率").fingerprint
+    assert item.fingerprint != replace(item, published_at=at + timedelta(seconds=1)).fingerprint
+    assert item.fingerprint != replace(item, summary="更正").fingerprint
+
+    english = replace(item, title="Apple expands AI service")
+    assert english.fingerprint == replace(english, title="APPLE expands AI service!").fingerprint
+    identified = replace(item, provider_record_id="7")
+    assert identified.fingerprint == replace(identified, title="勘误", summary="更正").fingerprint
+    assert identified.fingerprint != replace(identified, source="另一通讯社").fingerprint

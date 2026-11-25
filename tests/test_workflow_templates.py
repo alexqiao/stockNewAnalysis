@@ -65,6 +65,41 @@ def test_unsaved_task_offers_capture_without_invalid_update_form() -> None:
     assert 'data-workflow-form="task"' not in html
 
 
+def test_evidence_task_links_match_condition_form_anchors_and_do_not_route_to_time() -> None:
+    task: dict[str, Any] = {
+        "id": 1, "source_kind": "event", "source_id": 71, "kind": "evidence",
+        "condition_ids": ["delivery", "cancellation"], "status": "pending",
+    }
+    html = render("task_controls", task)
+    environment = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=select_autoescape())
+    panel = environment.from_string(
+        "{% from '_proof_verification.html' import proof_panel %}{{ proof_panel(proof) }}"
+    ).render(proof={"event_id": 71, "status": "pending", "conditions": [
+        {"condition_id": identifier, "status": "pending", "criticality": "critical",
+         "text": identifier} for identifier in task["condition_ids"]
+    ]})
+    for identifier in task["condition_ids"]:
+        anchor = f"event-proof-71-{identifier}"
+        assert f'href="/events/71#{anchor}"' in html
+        assert f'id="{anchor}"' in panel
+    assert "#event-timing" not in html
+    assert "不改变证据状态" in html and "保存检查进度" in html
+
+
+def test_event_tasks_route_time_and_research_to_distinct_destinations() -> None:
+    task = {"id": 1, "source_kind": "event", "source_id": 71, "status": "pending"}
+    assert 'href="/events/71#event-timing"' in render(
+        "task_controls", {**task, "kind": "first_disclosure"},
+    )
+    assert 'href="/events/71#event-proof-71"' in render(
+        "task_controls", {**task, "kind": "evidence"},
+    )
+    for kind in ("catalyst", "invalidation"):
+        html = render("task_controls", {**task, "kind": kind})
+        assert 'href="/events/71"' in html
+        assert "#event-timing" not in html
+
+
 def test_claim_editor_preserves_complete_existing_evidence_and_escapes_untrusted_text() -> None:
     html = render("claims_panel", [example_claim()])
     assert 'data-workflow-form="claim"' in html
@@ -107,7 +142,10 @@ def test_metrics_page_displays_every_evidence_rule_without_hiding_mixed_history(
     groups[mixed] = {
         **groups["legacy-v1"], "sample_size": 77,
         "by_freshness_rule_version": {
-            key: {**group, "sample_size": 77}
+            key: {**group, "sample_size": 77, "by_scoring_version": {
+                score: {**data, "sample_size": 77}
+                for score, data in group["by_scoring_version"].items()
+            }}
             for key, group in groups["legacy-v1"]["by_freshness_rule_version"].items()
         },
     }

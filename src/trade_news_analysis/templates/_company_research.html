@@ -1,0 +1,84 @@
+{% macro company_summary(company, security_id) %}
+{% if company %}
+<div class="company-summary" data-company-summary>
+  <p class="eyebrow">中长期 · 经营证据</p>
+  <strong>{{ company.fundamentals.label }}</strong>
+  <p>{{ company.fundamentals.summary }}</p>
+  {% if company.profile.payload.holding_reason %}<p><b>持有理由：</b>{{ company.profile.payload.holding_reason }}</p>{% endif %}
+  <p><b>假设复核：</b>{{ company.thesis.note }}</p>
+  <p><b>估值：</b>{{ company.valuation.note }}</p>
+  <a href="/securities/{{ security_id }}#company-research">查看经营变化与持仓依据 →</a>
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro amount(value) -%}
+{{ '{:,.2f}'.format(value) if value is not none else '未知' }}
+{%- endmacro %}
+
+{% macro comparison(value) -%}
+{% if value and value.status == 'available' %}
+  {% if value.change_pct is not none %}{{ '%+.1f%%'|format(value.change_pct) }}{% else %}变化 {{ amount(value.change) }}（基期非正，不算增长率）{% endif %}
+{% else %}{{ value.note if value else '缺少可比期间' }}{% endif %}
+{%- endmacro %}
+
+{% macro company_panel(company, security_id, editable=true) %}
+{% if company %}
+<section class="analysis-panel company-research" id="company-research" data-company-panel data-endpoint="/api/v1/research/securities/{{ security_id }}/company">
+  <div class="panel-heading"><div><p class="eyebrow">COMPANY RESEARCH</p><h2>中长期基本面与持仓依据</h2></div>{% if editable %}<button type="button" class="secondary" data-company-capture>保存当前观察</button>{% endif %}</div>
+  <p class="muted">按公司与财务期间复核经营变化。财务证据持续保留，近期没有新闻时不会清空已有研究。</p>
+  <div data-company-output>
+    <h3 data-company-label>{{ company.fundamentals.label }}</h3>
+    <p data-company-summary-text>{{ company.fundamentals.summary }}</p>
+    <p class="muted" data-company-scope>{{ company.fundamentals.scope_note or '' }}</p>
+    <ul data-company-changes>{% for change in company.changes['items'] %}<li>{{ change }}</li>{% endfor %}</ul>
+    <p><b>持仓假设：</b><span data-company-thesis>{{ company.thesis.note }}</span></p>
+    <p><b>估值依据：</b><span data-company-valuation>{{ company.valuation.note }}</span></p>
+    <p class="muted" data-company-valuation-assumptions>{{ company.valuation.assumptions or '' }}</p>
+    {% set price = company.valuation.pe.comparison_price if company.valuation.pe else none %}
+    <p class="muted" data-company-comparison-price>{% if price and price.value is not none %}估值比较价 {{ amount(price.value) }} · {{ price.source or '来源未知' }} · {{ price.as_of or '日期未知' }}{% endif %}</p>
+    <div class="table-scroll"><table data-company-metrics><thead><tr><th>经营指标</th><th>财务期间</th><th>已披露值</th><th>同比</th><th>前一期间</th><th>原始依据</th></tr></thead><tbody>
+    {% for metric in company.fundamentals.metrics %}
+      {% for kind, label in [('quarter','季度'), ('annual','年度')] %}{% set period = metric[kind] %}{% set point = period.latest %}
+      {% if point %}<tr><td>{{ metric.label }} · {{ label }}</td><td>{{ point.period_start or '时点' }}<br>{{ point.period_end }}</td><td>{{ amount(point.value) }} {{ point.unit }}</td><td>{{ comparison(period.yoy) }}</td><td>{{ comparison(period.previous) }}</td><td>{% if point.source_url and (point.source_url.startswith('https://') or point.source_url.startswith('http://')) %}<a href="{{ point.source_url }}" target="_blank" rel="noopener noreferrer">{{ point.source }} ↗</a>{% else %}{{ point.source }}{% endif %}<br><small>可知于 {{ point.available_at }}</small></td></tr>{% endif %}
+      {% endfor %}
+    {% else %}<tr><td colspan="6">暂无可比较的公司财务期间；基金按其资产类型研究。</td></tr>{% endfor %}
+    </tbody></table></div>
+    <ul data-company-gaps>{% for gap in company.fundamentals.gaps %}<li>{{ gap }}</li>{% endfor %}</ul>
+    <h3>下一次复核重点</h3>
+    <ul data-company-questions>{% for question in company.fundamentals.review_questions %}<li>{{ question }}</li>{% endfor %}</ul>
+    <div data-company-checks>{% for check in company.thesis.checkpoints %}<p>{{ {'met':'符合已设条件','breached':'触及复核条件','unknown':'证据不足'}.get(check.status, check.status) }} · {{ check.rationale or check.metric }} · 实际值 {{ check.actual if check.actual is not none else '未知' }} {{ check.actual_unit or check.unit }}{% if check.period_end %} · 截至 {{ check.period_end }}{% endif %}{% if check.note %} · {{ check.note }}{% endif %}</p>{% endfor %}</div>
+  </div>
+  <p role="status" aria-live="polite" data-company-status></p>
+  {% if editable %}
+  <details data-company-editor><summary>记录或修改我的持仓理由与复核条件</summary>
+    <p class="muted">经营解读来自现有披露；以下由你确认的条件用于持续复核，不会自动生成交易指令。同比阈值填百分数，例如 10 表示 10%。金额或股数阈值须使用上表的原单位。</p>
+    <form data-company-form>
+      <input type="hidden" name="expected_revision" value="{{ company.profile.revision }}">
+      <div class="company-profile-grid">
+        <label>我的持有理由<textarea name="holding_reason" rows="3" maxlength="4000">{{ company.profile.payload.holding_reason }}</textarea></label>
+        <label>预期持有期限<input name="investment_horizon" maxlength="200" value="{{ company.profile.payload.investment_horizon }}" placeholder="例如：跨越未来几个财报周期"></label>
+        <label>关键经营假设（每行一项）<textarea name="key_assumptions" rows="3">{{ company.profile.payload.key_assumptions|join('\n') }}</textarea></label>
+        <label>需要重新考虑持仓的事实（每行一项）<textarea name="falsifiers" rows="3">{{ company.profile.payload.falsifiers|join('\n') }}</textarea></label>
+        <label>资产类型<select name="asset_kind">{% for value,label in [('auto','使用已有资产资料'),('company','经营公司'),('fund','基金 / ETF')] %}<option value="{{ value }}" {% if company.profile.payload.asset_kind == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+        <label>估值方法<select name="valuation_method">{% for value,label in [('unset','尚未选择'),('pe','盈利与 PE 情景'),('dcf','现金流情景'),('ev_sales','收入与企业价值情景'),('nav','净资产 / 基金持仓'),('other','其他方法')] %}<option value="{{ value }}" {% if company.profile.payload.valuation_method == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+        <label>估值假设与出处<textarea name="valuation_assumptions" rows="3">{{ company.profile.payload.valuation_assumptions }}</textarea></label>
+      </div>
+      <h4>可量化的复核条件</h4>
+      <div data-company-checkpoint-editor></div>
+      <button type="button" class="secondary" data-company-add-check>添加条件</button>
+      <div class="actions"><button type="submit" class="primary">保存并复核</button><button type="button" class="secondary" data-company-check-latest>核对服务器版本</button></div>
+      <p class="muted">保存冲突或网络中断会保留草稿。核对服务器版本后，可明确选择以当前草稿更新最新版本。</p>
+      <button type="button" class="secondary" data-company-accept-revision hidden>已核对最新版本，以当前草稿继续编辑</button>
+      <pre data-company-remote-profile hidden></pre>
+    </form>
+  </details>
+  {% endif %}
+  <details><summary>研究观察与档案修订记录</summary><div data-company-history>
+    {% for item in company.history %}<p>观察 #{{ item.id }} · {{ item.recorded_at or item.as_of }}{% if item.summary %} · {{ item.summary }}{% endif %}</p>{% if item.changes %}<ul>{% for change in item.changes %}<li>{{ change }}</li>{% endfor %}</ul>{% endif %}{% else %}<p>尚未保存公司研究观察；保存后会保留当时的证据与判断。</p>{% endfor %}
+    {% for item in company.profile.history %}<details><summary>档案版本 {{ item.revision }} · {{ item.recorded_at }}</summary><p>持有理由：{{ item.payload.holding_reason or '未填写' }}</p><p>持有期限：{{ item.payload.investment_horizon or '未填写' }}</p><p>关键假设：{{ item.payload.key_assumptions|join('；') or '未填写' }}</p><p>反证：{{ item.payload.falsifiers|join('；') or '未填写' }}</p><p>估值假设：{{ item.payload.valuation_assumptions or '未填写' }}</p>{% for check in item.payload.checkpoints %}<p>复核条件：{{ check.rationale or check.metric }} · {{ check.threshold }} {{ '%' if check.measure == 'yoy_pct' else check.unit }}</p>{% endfor %}</details>{% endfor %}
+  </div></details>
+  <script type="application/json" data-company-initial>{{ {'profile': company.profile}|tojson }}</script>
+</section>
+{% endif %}
+{% endmacro %}

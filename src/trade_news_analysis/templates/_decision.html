@@ -6,6 +6,8 @@
 <div class="action-verdict decision-brief {{ judgment.strategy.execution.action_code }}" data-decision-brief>
   <span>{{ judgment.strategy.horizon }} 日 · {{ {"unknown": "持仓待确认", "flat": "未持仓", "long": "已持仓", "short": "空头"}[action.holding_status] }}</span>
   <strong>{{ brief.action }}</strong>
+  {% if brief.research_label %}<p data-research-verdict><b>研究判断：</b>{{ brief.research_label }}。{{ brief.research_summary }}</p>{% endif %}
+  {% if brief.execution_summary %}<p data-execution-verdict><b>执行条件：</b>{{ brief.execution_summary }}</p>{% endif %}
   {% if brief.holdings_note %}<p class="muted" data-holdings-note>{{ brief.holdings_note }}</p>{% endif %}
   <p><b>依据：</b>{{ brief.reason }}</p>
   <p><b>下一步：</b>{{ brief.next_step }}
@@ -29,8 +31,12 @@
 <p class="muted">{{ strategy.execution.conditions.recheck }}</p>
 {% endif %}
 {% if strategy.execution.event_reference and strategy.execution.event_reference.id %}<a href="/events/{{ strategy.execution.event_reference.id }}">核对本次条件对应的事件 →</a>{% endif %}
+{% if strategy.earnings_scenarios %}<details><summary>订单业绩情景（含人工假设）</summary>{% for scenario in strategy.earnings_scenarios %}<p><a href="/events/{{ scenario.event_id }}#event-earnings-{{ security_id }}">事件 #{{ scenario.event_id }} · 修订 #{{ scenario.revision }} →</a> · {{ {'complete': '输入完整的情景', 'partial': '部分可测算', 'incomplete': '输入待补充', 'stale': '依据变化，需复核'}.get(scenario.status, scenario.status) }}</p>{% endfor %}<p class="muted">订单贡献不等于预期差，情景不自动提升执行就绪状态。</p></details>{% endif %}
 <p class="muted">{{ strategy.execution.label }}{% if not strategy.execution.ready %}；当前方向不代表已具备下单条件。{% endif %}</p>
-{% if strategy.execution.blockers %}<details><summary>具体待解决条件</summary><ul>{% for item in strategy.execution.blockers %}<li>{{ item }}</li>{% endfor %}</ul></details>{% endif %}
+{% if strategy.execution.blockers %}<details><summary>具体待解决条件</summary>
+{% if strategy.execution.blocker_groups %}{% for key, title in [('evidence', '事实与信号'), ('market', '行情资料'), ('account', '账户资料'), ('risk', '风险约束')] %}{% if strategy.execution.blocker_groups[key] %}<h4>{{ title }}</h4><ul>{% for item in strategy.execution.blocker_groups[key] %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}{% endfor %}
+{% else %}<ul>{% for item in strategy.execution.blockers %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+<a href="/research?security_id={{ security_id }}#verification">核验已有原始材料 →</a></details>{% endif %}
 <a href="/research?security_id={{ security_id }}#risk">查看持仓、修改参数与测算股数 →</a></div>
 {% endif %}
 <details class="research-details"><summary>原规则对照：{{ action.label }}</summary>
@@ -62,7 +68,7 @@
     <p><strong>未满足：</strong>{{ task.on_fail }}</p>
     {{ task_controls(task) }}
     {% endif %}
-    {% if task.source_kind == 'event' %}<a href="/events/{{ task.source_id }}">{{ task.source_label }} →</a>
+    {% if task.source_kind == 'event' %}<a href="/events/{{ task.source_id }}{% if task.kind == 'evidence' %}#event-proof-{{ task.source_id }}{% if task.condition_ids %}-{{ task.condition_ids[0] }}{% endif %}{% elif task.kind == 'first_disclosure' %}#event-timing{% endif %}">{{ task.source_label }} →</a>
     {% elif task.source_kind == 'post' %}<a href="/x?post_id={{ task.source_id }}#post-{{ task.source_id }}">{{ task.source_label }} →</a>
     {% elif task.source_kind == 'valuation' %}<a href="/securities/{{ security_id }}#pe-analysis">{{ task.source_label }} →</a>
     {% elif task.source_kind == 'watchlist' %}<a href="/watchlist">{{ task.source_label }} →</a>

@@ -8,12 +8,37 @@
 {% if health.coverage_warning %}<div class="notice">{{ health.coverage_warning }}</div>{% endif %}
 <div class="metric-grid">
   <div class="metric"><span>服务 / 数据可用性</span><strong>{{ health.service_status }} / {{ health.status }}</strong></div>
-  <div class="metric"><span>LLM</span><strong>{{ "已配置" if health.llm_configured else "未配置" }}</strong></div>
+  <div class="metric"><span>LLM</span><strong>{{ "已暂停" if not health.llm_enabled else ("已配置" if health.llm_configured else "未配置") }}</strong></div>
   <div class="metric"><span>Tushare</span><strong>{{ "已配置" if health.tushare_configured else "免费降级" }}</strong></div>
   <div class="metric"><span>语义聚类</span><strong>{% if not health.semantic_clustering.enabled %}未启用{% elif health.semantic_clustering.lexical_fallback %}词法回退{% else %}已启用{% endif %}</strong></div>
   <div class="metric"><span>流水线</span><strong>{{ "运行中" if health.pipeline_busy else "空闲" }}</strong></div>
   <div class="metric"><span>X 博主采集</span><strong>{% if health.x_browser_enabled %}每 {{ health.x_fetch_interval_hours }} 小时{% else %}未启用{% endif %}</strong></div>
 </div>
+{% set budget = health.llm_budget %}
+<section class="analysis-panel">
+  <h2>每日模型预算</h2>
+  <p>每天最多 ${{ "%.2f"|format(budget.limit_micro_usd / 1000000) }}，北京时间 00:00 重置。新闻采集继续运行。</p>
+  {% if budget.spent_micro_usd is defined %}
+  <p>已结算 ${{ "%.6f"|format(budget.spent_micro_usd / 1000000) }} · 已预留 ${{ "%.6f"|format(budget.reserved_micro_usd / 1000000) }} · 可用 ${{ "%.6f"|format(budget.remaining_micro_usd / 1000000) }}</p>
+  <p class="muted">余额不足以覆盖下一次调用时提前暂停；未确认费用的请求继续占用额度。</p>
+  {% endif %}
+  {% if budget.blocked %}<div class="notice">{{ {'daily_limit':'今日预算已用完或已被未决请求预留，模型分析暂停。','uncertain':'存在费用未确认的请求，核清账单前暂停模型分析。','overrun':'供应商账单超出预留金额，核清原因前暂停模型分析。'}.get(budget.block_reason, budget.block_reason) }}</div>{% endif %}
+</section>
+{% if recovery_enabled %}
+<section class="analysis-panel" id="analysis-recovery">
+  <h2>重评最近 7 天新闻</h2>
+  <p>仅处理最近 7 天发布且有可用原文的报道。“近7天过期分析”覆盖全部近期新闻，无需关联自选股；“近7天失败分析”只恢复关联当前自选股的失败记录。旧事件有近期新报道时也可重评；更早报道保留历史，不自动重评。每条最多尝试 3 次，保留旧结果与本次记录。</p>
+  <label>重评范围<select id="recovery-mode"><option value="recent_stale">近7天过期分析</option><option value="failed">近7天失败分析</option></select></label>
+  <label>本批上限<input id="recovery-limit" type="number" min="1" max="100" value="20"></label>
+  <button type="button" class="secondary" id="recovery-preview">预览可恢复事件</button>
+  <p id="recovery-message" role="status" aria-live="polite"></p>
+  <div id="recovery-candidates"></div>
+  <button type="button" id="recovery-submit" disabled>恢复所选事件</button>
+  <p class="muted">已有任务运行时，恢复批次会持久保存并排队。关闭页面后仍继续；服务中断后可保留已用次数继续恢复。</p>
+  <h3>恢复批次</h3><button type="button" class="secondary" id="recovery-refresh">刷新批次状态</button>
+  <div id="recovery-batches"></div>
+</section>
+{% endif %}
 <section class="analysis-panel"><h2>最近任务</h2>
   <table><thead><tr><th>任务</th><th>阶段</th><th>状态</th><th>开始 / 完成</th><th>结果与错误</th></tr></thead><tbody>
   {% for run in health.latest_runs %}<tr><td>#{{ run.id }} · {{ run.trigger }}</td><td>{{ phases.get(run.phase, run.phase) }}</td><td>{{ statuses.get(run.status, run.status) }}{% if not run.is_terminal %} · 尚未结束{% endif %}</td><td>{{ run.started_at }}<br>{{ run.completed_at or "—" }}</td><td>{% for key, value in run.summary.items() %}{{ labels.get(key, key) }}: {{ value }}<br>{% endfor %}{{ run.errors|join("；") }}</td></tr>{% else %}<tr><td colspan="5">暂无任务</td></tr>{% endfor %}
@@ -27,3 +52,4 @@
   </tbody></table>
 </section>
 {% endblock %}
+{% block scripts %}{% if recovery_enabled %}<script src="/static/analysis-recovery.js?v={{ asset_version }}" defer></script>{% endif %}{% endblock %}

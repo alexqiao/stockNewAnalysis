@@ -24,6 +24,7 @@ from ..workflow_models import (
     XClaimHistory,
     XClaimSecurity,
 )
+from .review_deadlines import ReviewDeadline, claim_deadline, exchange_deadline
 from .scoring import event_is_available
 from .social_context import _identity
 
@@ -34,6 +35,7 @@ CLAIM_LABELS = {
     "pending": "待核实", "partially_supported": "部分有依据", "verified": "已人工核实",
     "refuted": "已被反证", "expired": "已过期",
 }
+_REVIEW_SCOPE_REASON = "保留人工核验关联"
 
 
 @dataclass
@@ -92,17 +94,35 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _business_deadline(start: datetime, sessions: int, market: str = "US") -> datetime:
-    """Review at the close of the Nth exchange session after the local start date."""
-    import pandas as pd
+def _due(value: datetime | None, current: datetime) -> bool:
+    return value is not None and _utc(value) <= current
 
-    from .market_research import calendar_for_market
 
-    calendar = calendar_for_market(market)
-    next_day = _utc(start).astimezone(calendar.tz).date() + timedelta(days=1)
-    first = calendar.date_to_session(pd.Timestamp(next_day), direction="next")
-    last = calendar.sessions_window(first, sessions)[-1]
-    return _utc(calendar.session_close(last).to_pydatetime())
+def _set_deadline(record: ActionTask | XClaim, result: ReviewDeadline) -> None:
+    record.review_due_at = result.due_at
+    record.review_deadline_status = result.status
+    record.review_deadline_note = result.note
+
+
+def _deadline_fields(record: ActionTask | XClaim) -> dict[str, Any]:
+    return {"review_deadline_status": record.review_deadline_status,
+            "review_deadline_note": record.review_deadline_note,
+            "review_due_manual": record.review_due_manual}
+
+
+def _deadline_diagnostics(records: Sequence[ActionTask | XClaim]) -> dict[str, Any]:
+    missing = [record for record in records
+               if record.review_deadline_status == "calendar_unavailable"]
+    return {
+        "deadline_unavailable": len(missing),
+        "deadline_diagnostics": [{
+            "code": "calendar_unavailable", "record_id": record.id,
+            "kind": "task" if isinstance(record, ActionTask) else "claim",
+            "security_id": record.security_id if isinstance(record, ActionTask) else None,
+            "post_id": record.post_id if isinstance(record, XClaim) else None,
+            "reason": record.review_deadline_note,
+        } for record in missing[:20]],
+    }
 
 
 class RevisionConflict(ValueError):
@@ -133,9 +153,11 @@ def _guard_revision(
     session.expire_all()
 
 
-def _deadline(value: datetime | None, current: datetime, fallback: datetime) -> datetime:
-    deadline = _utc(value) if value is not None else _utc(fallback)
-    if deadline <= current:
+def _deadline(
+    value: datetime | None, current: datetime, fallback: datetime | None,
+) -> datetime | None:
+    deadline = _utc(value) if value is not None else (_utc(fallback) if fallback else None)
+    if _due(deadline, current):
         raise ValueError("复核期限须晚于当前时间；过期项目重新打开时请设置新的期限")
     return deadline
 
@@ -176,6 +198,7 @@ def _history(rows: Sequence[Any]) -> list[dict[str, Any]]:
 def _task_snapshot(task: ActionTask) -> dict[str, Any]:
     return {
         "status": task.status, "note": task.note, "review_due_at": _iso(task.review_due_at),
+        **_deadline_fields(task),
         "source_version": task.source_version, "payload": task.payload,
         "expiration_reason": task.expiration_reason,
     }
@@ -192,16 +215,21 @@ def _task_audit(
     ))
 
 
-def _task_dict(task: ActionTask) -> dict[str, Any]:
+def _task_lifecycle(task: ActionTask) -> dict[str, Any]:
     return {
-        **task.payload, "id": task.id, "task_key": task.task_key,
+        "id": task.id, "task_key": task.task_key,
         "security_id": task.security_id, "horizon": task.horizon,
         "status": task.status, "status_label": TASK_LABELS[task.status], "note": task.note,
         "review_due_at": _iso(task.review_due_at), "completed_at": _iso(task.completed_at),
+        **_deadline_fields(task),
         "expiration_reason": task.expiration_reason, "updated_at": _iso(task.updated_at),
         "history": _history(task.history), "completion_does_not_trigger_trade": True,
         "persisted": True, "needs_refresh": False, "revision": task.revision,
     }
+
+
+def _task_dict(task: ActionTask) -> dict[str, Any]:
+    return {**task.payload, **_task_lifecycle(task)}
 
 
 def _task_source(
@@ -271,6 +299,7 @@ def sync_action_tasks(
             continue
         payload = {key: value for key, value in raw.items() if key not in {
             "id", "task_key", "history", "status", "status_label", "note", "review_due_at",
+            "review_deadline_status", "review_deadline_note", "review_due_manual",
         }}
         detail = re.sub(r"\s+", " ", str(payload.get("detail") or "")).strip()
         key = _digest([security_id, horizon, payload.get("kind"), payload.get("source_kind"),
@@ -289,9 +318,10 @@ def sync_action_tasks(
                 source_kind=str(payload.get("source_kind") or ""),
                 source_id=payload.get("source_id"), source_version=version,
                 payload=payload, status="pending", note="", expiration_reason="",
-                review_due_at=_business_deadline(current, horizon, security.market),
+                review_anchor_at=current,
                 created_at=current, updated_at=current, last_seen_at=current,
             )
+            _set_deadline(task, exchange_deadline(current, horizon, security.market))
             session.add(task)
             _task_audit(task, None, "created", current)
         else:
@@ -305,9 +335,16 @@ def sync_action_tasks(
                 task.completed_at = None
                 task.source_version = version
                 if not task.review_due_manual:
-                    task.review_due_at = _business_deadline(current, horizon, security.market)
+                    task.review_anchor_at = current
+                    _set_deadline(task, exchange_deadline(current, horizon, security.market))
                 _task_audit(task, previous, "source_changed" if changed else "restored", current)
-            elif task.status != "expired" and _utc(task.review_due_at) <= current:
+            elif not task.review_due_manual and task.review_due_at is None:
+                _set_deadline(task, exchange_deadline(
+                    task.review_anchor_at or task.created_at, horizon, security.market,
+                ))
+                if task.review_due_at is not None:
+                    _task_audit(task, previous, "calendar_recovered", current)
+            if task.status != "expired" and _due(task.review_due_at, current):
                 task.status, task.expiration_reason = "expired", "deadline"
                 _task_audit(task, previous, "deadline", current)
         result.append(task)
@@ -318,6 +355,7 @@ def sync_action_tasks(
             _task_audit(task, previous, "not_in_plan", current)
     session.flush()
     return {**plan, "horizon": horizon, "tasks": [_task_dict(task) for task in result],
+            **_deadline_diagnostics(result),
             "completion_does_not_trigger_trade": True}
 
 
@@ -337,9 +375,11 @@ def list_tasks(
     return [_task_read_state(task, current) for task in tasks]
 
 
-def _task_read_state(task: ActionTask, now: datetime) -> dict[str, Any]:
-    result = _task_dict(task)
-    if _utc(task.review_due_at) <= now and task.status != "expired":
+def _task_read_state(
+    task: ActionTask, now: datetime, *, include_payload: bool = True,
+) -> dict[str, Any]:
+    result = _task_dict(task) if include_payload else _task_lifecycle(task)
+    if _due(task.review_due_at, now) and task.status != "expired":
         result.update(status="expired", status_label=TASK_LABELS["expired"],
                       expiration_reason="deadline", needs_refresh=True)
     return result
@@ -377,7 +417,7 @@ def read_action_plan(
                           "note": "", "review_due_at": None, "history": [],
                           "completion_does_not_trigger_trade": True})
             continue
-        item = {**raw, **_task_read_state(task, current)}
+        item = {**raw, **_task_read_state(task, current, include_payload=False)}
         version, available = _task_source(session, security_id, raw, current, preloaded=preloaded)
         if not available:
             item.update(status="expired", status_label=TASK_LABELS["expired"],
@@ -413,7 +453,7 @@ def update_task(
         raise ValueError("原始来源已不可用，请重新生成行动计划后核验")
     if available and version != task.source_version and status != "expired":
         raise ValueError("原始来源已有变化，请先刷新行动计划再核验")
-    if task.status != "expired" and _utc(task.review_due_at) <= current:
+    if task.status != "expired" and _due(task.review_due_at, current):
         previous = task.status
         task.status, task.expiration_reason = "expired", "deadline"
         _task_audit(task, previous, "deadline", current)
@@ -422,6 +462,7 @@ def update_task(
     task.review_due_at = deadline
     if review_due_at is not None:
         task.review_due_manual = True
+        task.review_deadline_status, task.review_deadline_note = "ready", ""
     task.completed_at = current if status == "done" else None
     task.expiration_reason = "manual" if status == "expired" else ""
     _task_audit(task, previous, "manual_review", current)
@@ -433,9 +474,25 @@ def _claim_snapshot(claim: XClaim) -> dict[str, Any]:
     return {
         "status": claim.status, "note": claim.note, "claim_text": claim.claim_text,
         "source_version": claim.source_version, "source_snapshot": claim.source_snapshot,
+        "review_security_ids": sorted(link.security_id for link in claim.securities),
         "review_due_at": _iso(claim.review_due_at), "evidence": _evidence_dicts(claim),
+        **_deadline_fields(claim),
         "expiration_reason": claim.expiration_reason,
     }
+
+
+def _review_security_ids(claim: XClaim) -> set[int] | None:
+    """None denotes a legacy review whose current scope must be captured once."""
+    if claim.reviewed_at is None:
+        return set()
+    for entry in reversed(claim.history):
+        if (entry.reason in {"manual_review", _REVIEW_SCOPE_REASON}
+                and entry.snapshot.get("source_version") == claim.source_version):
+            scope = entry.snapshot.get("review_security_ids")
+            return {identity for identity in scope if isinstance(identity, int)} if isinstance(
+                scope, list
+            ) else None
+    return set()
 
 
 def _claim_audit(
@@ -465,11 +522,13 @@ def _claim_dict(claim: XClaim, *, include_history: bool = True) -> dict[str, Any
         "published_at": _iso(claim.published_at), "claim_text": claim.claim_text,
         "claim_kind": claim.claim_kind, "verification_needs": claim.verification_needs,
         "source_truncated": claim.source_truncated, "source_snapshot": claim.source_snapshot,
+        "source_version": claim.source_version,
         "security_ids": [link.security_id for link in claim.securities],
         "securities": [{"security_id": link.security_id, "match_basis": link.match_basis}
                        for link in claim.securities],
         "status": claim.status, "status_label": CLAIM_LABELS[claim.status], "note": claim.note,
         "review_due_at": _iso(claim.review_due_at), "reviewed_at": _iso(claim.reviewed_at),
+        **_deadline_fields(claim),
         "expiration_reason": claim.expiration_reason, "evidence": evidence,
         "independent_evidence_count": len({item["source_key"] for item in evidence}),
         "official_support_count": len({item["source_key"] for item in evidence
@@ -521,14 +580,14 @@ def _claim_associations(
     maps: tuple[dict[str, set[int]], dict[int, set[int]], dict[str, set[int]]],
 ) -> dict[int, str]:
     identities, events, themes = maps
-    matches = {
-        security_id: "event" for security_id in events.get(post.related_event_id or 0, set())
-    }
+    matches: dict[int, str] = {}
     for entity in _strings(screening.get("entities")):
         found = identities.get(_identity(entity), set())
         if len(found) == 1:
             for security_id in found:
                 matches.setdefault(security_id, "entity")
+    for security_id in events.get(post.related_event_id or 0, set()):
+        matches.setdefault(security_id, "event")
     for theme in _strings(screening.get("themes")):
         for security_id in themes.get(_identity(theme), set()):
             matches.setdefault(security_id, "theme")
@@ -569,7 +628,7 @@ def _post_available(post: XPost | None, now: datetime) -> bool:
     )
 
 
-def sync_x_claims(session: Session, now: datetime | None = None) -> dict[str, int]:
+def sync_x_claims(session: Session, now: datetime | None = None) -> dict[str, Any]:
     """Extract review subjects from saved posts; no network, promotion, or fact inference."""
     current = _now(now)
     maps = _association_maps(session, current)
@@ -579,6 +638,7 @@ def sync_x_claims(session: Session, now: datetime | None = None) -> dict[str, in
     by_key = {claim.claim_key: claim for claim in stored}
     active_keys: set[str] = set()
     created = updated = expired = 0
+    processed_claims: list[XClaim] = []
     posts = session.scalars(select(XPost).where(
         XPost.published_at <= current,
         XPost.screening_status.not_in(["ignore", "ignored"]),
@@ -592,6 +652,8 @@ def sync_x_claims(session: Session, now: datetime | None = None) -> dict[str, in
         kind = "fact_claim"
         if not texts and isinstance(screening.get("claim_summary"), str):
             texts, kind = _strings([screening["claim_summary"]]), "summary_to_verify"
+        if not texts:
+            continue
         snapshot = _post_snapshot(post)
         version = _digest(snapshot)
         needs = _strings(screening.get("verification_needs"))
@@ -600,9 +662,7 @@ def sync_x_claims(session: Session, now: datetime | None = None) -> dict[str, in
             str(screening.get("horizon")), 5
         )
         markets = set(session.scalars(select(Security.market).where(Security.id.in_(matches))))
-        default_due = min(
-            _business_deadline(post.published_at, sessions, market) for market in markets
-        ) if markets else _utc(post.published_at) + timedelta(days=sessions)
+        default_deadline = claim_deadline(post.published_at, sessions, markets)
         for text in texts:
             key = _digest([post.id, re.sub(r"\s+", " ", text).casefold()])
             if key in active_keys:
@@ -615,9 +675,10 @@ def sync_x_claims(session: Session, now: datetime | None = None) -> dict[str, in
                     published_at=post.published_at, claim_text=text, claim_kind=kind,
                     verification_needs=needs, source_truncated=snapshot["is_truncated"],
                     source_version=version, source_snapshot=snapshot, status="pending", note="",
-                    expiration_reason="", review_due_at=default_due,
+                    expiration_reason="", review_due_manual=False,
                     created_at=current, updated_at=current,
                 )
+                _set_deadline(claim, default_deadline)
                 session.add(claim)
                 _claim_audit(claim, None, "created", current)
                 created += 1
@@ -628,16 +689,30 @@ def sync_x_claims(session: Session, now: datetime | None = None) -> dict[str, in
                 claim.verification_needs = needs
                 claim.status, claim.note, claim.expiration_reason = "pending", "", ""
                 claim.reviewed_at = None
+                if not claim.review_due_manual:
+                    _set_deadline(claim, default_deadline)
                 _claim_audit(claim, previous, "source_changed", current)
                 updated += 1
-            elif claim.status == "expired" and claim.expiration_reason == "source_unavailable":
-                if _utc(claim.review_due_at) > current:
+            else:
+                if not claim.review_due_manual and claim.review_due_at is None:
+                    _set_deadline(claim, default_deadline)
+                    if claim.review_due_at is not None:
+                        _claim_audit(claim, claim.status, "calendar_recovered", current)
+                        updated += 1
+                if (claim.status == "expired" and claim.expiration_reason == "source_unavailable"
+                        and not _due(claim.review_due_at, current)):
                     claim.status, claim.expiration_reason, claim.note = "pending", "", ""
                     claim.reviewed_at = None
                     _claim_audit(claim, "expired", "restored", current)
                     updated += 1
             existing_links = {link.security_id: link for link in claim.securities}
-            for security_id, basis in matches.items():
+            review_scope = _review_security_ids(claim)
+            if review_scope is None:
+                review_scope = set(existing_links)
+                _claim_audit(claim, claim.status, _REVIEW_SCOPE_REASON, current)
+                updated += 1
+            claim_matches = {**matches, **dict.fromkeys(review_scope, "reviewed")}
+            for security_id, basis in claim_matches.items():
                 if security_id in existing_links:
                     existing_links[security_id].match_basis = basis
                 else:
@@ -645,18 +720,20 @@ def sync_x_claims(session: Session, now: datetime | None = None) -> dict[str, in
                         security_id=security_id, match_basis=basis
                     ))
             for link in list(claim.securities):
-                if link.security_id not in matches:
+                if link.security_id not in claim_matches:
                     claim.securities.remove(link)
-            if _utc(claim.review_due_at) <= current:
+            if _due(claim.review_due_at, current):
                 expired += int(_expire_claim(claim, current, "deadline"))
+            processed_claims.append(claim)
     for claim in stored:
         if claim.claim_key not in active_keys:
             expired += int(_expire_claim(claim, current, "source_unavailable"))
-        elif _utc(claim.review_due_at) <= current:
+        elif _due(claim.review_due_at, current):
             expired += int(_expire_claim(claim, current, "deadline"))
     session.flush()
     return {
-        "created": created, "updated": updated, "expired": expired, "total": len(stored) + created
+        "created": created, "updated": updated, "expired": expired, "total": len(stored) + created,
+        **_deadline_diagnostics(processed_claims),
     }
 
 
@@ -719,7 +796,7 @@ def list_claims(
         elif post is not None and _digest(_post_snapshot(post)) != claim.source_version:
             item.update(status="pending", status_label="来源变化，待重新核实",
                         note="", needs_refresh=True)
-        if _utc(claim.review_due_at) <= current and claim.status != "expired":
+        if _due(claim.review_due_at, current) and claim.status != "expired":
             item.update(status="expired", status_label=CLAIM_LABELS["expired"],
                         expiration_reason="deadline")
         result.append(item)
@@ -744,7 +821,9 @@ def claim_page(
     if status == "expired":
         query = query.where(or_(XClaim.status == "expired", XClaim.review_due_at <= current))
     elif status is not None:
-        query = query.where(XClaim.status == status, XClaim.review_due_at > current)
+        query = query.where(XClaim.status == status, or_(
+            XClaim.review_due_at.is_(None), XClaim.review_due_at > current,
+        ))
     ids = list(session.scalars(query.order_by(XClaim.id.desc()).limit(limit + 1)))
     more, ids = len(ids) > limit, ids[:limit]
     items = list_claims(session, security_id, now=current, claim_ids=ids, include_history=False)
@@ -831,7 +910,7 @@ def update_claim(
     if (status != "expired" and post is not None
             and _digest(_post_snapshot(post)) != claim.source_version):
         raise ValueError("原始帖子已有变化，请先刷新主张清单再核验")
-    if _utc(claim.review_due_at) <= current:
+    if _due(claim.review_due_at, current):
         _expire_claim(claim, current, "deadline")
     previous = claim.status
     if evidence is not None:
@@ -848,8 +927,14 @@ def update_claim(
             if (stored_evidence.source_key, stored_evidence.stance) not in wanted:
                 claim.evidence.remove(stored_evidence)
     claim.status, claim.note, claim.review_due_at = status, note.strip(), deadline
+    if review_due_at is not None:
+        claim.review_due_manual = True
+        claim.review_deadline_status, claim.review_deadline_note = "ready", ""
     claim.reviewed_at = current
     claim.expiration_reason = "manual" if status == "expired" else ""
+    # Keep this review's securities when its own invalidation removes inferred links.
+    for link in claim.securities:
+        link.match_basis = "reviewed"
     _claim_audit(claim, previous, "manual_review", current)
     session.flush()
     changed_events = []
@@ -858,6 +943,6 @@ def update_claim(
 
         changed_events = invalidate_security_analysis(
             session, [link.security_id for link in claim.securities],
-            "人工主张核验已变化，请重新分析",
+            "人工主张核验已变化",
         )
     return {**_claim_dict(claim), "invalidated_event_ids": changed_events}

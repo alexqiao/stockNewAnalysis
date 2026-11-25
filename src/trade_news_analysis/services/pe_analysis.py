@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from collections.abc import Mapping
+from dataclasses import asdict
+from datetime import UTC, date, datetime, timedelta
+from math import isfinite
 from typing import Any
 
 from sqlalchemy import select
@@ -10,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..models import PEAnalysisProfile, Security, utc_now
 from ..schemas import PEAnalysisUpdate
+from .market_research import number, parse_time, quote_session_age, utc
 from .providers import FundamentalSnapshot
 
 FORECAST_YEARS = 4
@@ -52,6 +56,12 @@ def apply_update(profile: PEAnalysisProfile, payload: PEAnalysisUpdate) -> None:
     profile.shares_outstanding_override = overrides.shares_outstanding
     profile.revenue_override = overrides.revenue
     profile.net_income_override = overrides.net_income
+    if "override_basis" in payload.model_fields_set:
+        profile.override_basis = asdict(payload.override_basis) if payload.override_basis else None
+    elif all(value is None for value in (
+        overrides.revenue, overrides.net_income, overrides.shares_outstanding,
+    )):
+        profile.override_basis = None
     profile.assumptions = [item.model_dump() for item in payload.assumptions]
     profile.updated_at = now
 
@@ -68,6 +78,7 @@ def apply_snapshot(
     profile.source_shares_outstanding = snapshot.shares_outstanding
     profile.source_revenue = snapshot.revenue
     profile.source_net_income = snapshot.net_income
+    profile.source_basis = snapshot.valuation_basis()
     profile.source_name = snapshot.source
     profile.source_attempted_at = now
     profile.source_fetched_at = now
@@ -78,8 +89,11 @@ def apply_snapshot(
         snapshot.net_income,
         snapshot.shares_outstanding,
     )
-    profile.source_status = "partial" if missing else "ready"
-    profile.source_error = f"缺少自动数据：{'、'.join(missing)}" if missing else None
+    _, _, basis_reason = _eps_scale(profile.source_basis, snapshot.fiscal_year, now.date())
+    profile.source_error = (
+        f"缺少自动数据：{'、'.join(missing)}" if missing else basis_reason or None
+    )
+    profile.source_status = "partial" if profile.source_error else "ready"
     profile.updated_at = now
 
 
@@ -107,6 +121,54 @@ def is_refresh_recommended(
     return current - attempted >= SOURCE_TTL
 
 
+def _eps_scale(
+    basis: Mapping[str, Any], fiscal_year: int | None, as_of: date,
+) -> tuple[float | None, str, str]:
+    """Convert reported profit per denominator share into quote currency per traded unit."""
+    report, quote = basis.get("reporting_currency"), basis.get("quote_currency")
+    unknown = "basis_unknown"
+    if not all(isinstance(code, str) and len(code) == 3 and code.isascii()
+               and code.isalpha() and code.isupper() and code not in {"XXX", "UNK"}
+               for code in (report, quote)):
+        return None, unknown, "口径未知，缺少明确的财报币种或报价币种。"
+    if basis.get("listing_currency") and quote != basis["listing_currency"]:
+        return None, "currency_mismatch", "币种不一致，比较价币种与证券的交易币种不符。"
+    fx = 1.0
+    if report != quote:
+        rate = number(basis.get("fx_rate"))
+        try:
+            rate_date = date.fromisoformat(str(basis.get("fx_date")))
+        except ValueError:
+            rate_date = None
+        if (rate is None or rate <= 0 or not rate_date or rate_date > as_of
+                or not str(basis.get("fx_source") or "").strip()):
+            reason = f"币种不一致，缺少有日期和来源的 {report}/{quote} 汇率。"
+            return None, "currency_mismatch", reason
+        fx = rate
+    amounts = {"units": 1, "thousands": 1000, "millions": 1_000_000}
+    unit_scale = amounts.get(str(basis.get("amount_unit")))
+    if unit_scale is None or basis.get("net_income_basis") != "common_stockholders":
+        return None, unknown, "口径未知，需核实财报金额单位和归属普通股股东的净利润。"
+    for key in ("financial_period_end", "share_count_as_of"):
+        if basis.get(key):
+            try:
+                stamp = date.fromisoformat(str(basis[key]))
+            except ValueError:
+                return None, unknown, "口径未知，财报期间或股数日期无效。"
+            if stamp > as_of or (key == "financial_period_end" and stamp.year != fiscal_year):
+                return None, unknown, "口径未知，财报期间或股数日期与估值基准不符。"
+    if basis.get("share_count_type") != "current_outstanding":
+        return None, unknown, "口径未知，预测需要当前发行在外股数，历史加权平均股数不能替代。"
+    shares, traded = basis.get("share_count_unit"), basis.get("quote_share_unit")
+    if (shares, traded) in {("ordinary", "ordinary"), ("adr_equivalent", "adr")}:
+        return unit_scale * fx, "ready", ""
+    if shares == "ordinary" and traded == "adr":
+        ratio = number(basis.get("adr_ratio"))
+        if ratio is not None and ratio > 0 and isfinite(ratio * fx * unit_scale):
+            return unit_scale * fx * ratio, "ready", ""
+    return None, unknown, "口径未知，需核实发行股数单位、报价股份类型及每份 ADR 代表的普通股数。"
+
+
 def calculate_forecast(
     *,
     fiscal_year: int | None,
@@ -115,13 +177,26 @@ def calculate_forecast(
     net_income: float | None,
     shares_outstanding: float | None,
     assumptions: list[dict[str, Any]],
+    basis: Mapping[str, Any] | None = None,
+    as_of: datetime | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
+    valuation_date = (as_of or utc_now()).date()
     warnings: list[str] = []
     missing = _missing_base_fields(
         fiscal_year, current_price, revenue, net_income, shares_outstanding
     )
     if missing:
         warnings.append(f"缺少有效基础数据：{'、'.join(missing)}")
+    scale, basis_status, basis_reason = _eps_scale(basis or {}, fiscal_year, valuation_date)
+    if basis_reason:
+        warnings.append(basis_reason)
+    stale_base = fiscal_year is not None and fiscal_year < valuation_date.year - 1
+    future_base = fiscal_year is not None and fiscal_year > valuation_date.year
+    if stale_base:
+        warnings.append("基准财年过旧，请刷新或补齐最近年度财报；历史情景不用于当前估值判断")
+    if future_base:
+        warnings.append("基准财年晚于当前年度，请核对财报期间")
+    warnings.append("缺少各年度的明确目标日期，暂不计算 CAGR；年度序号不等于剩余持有年数")
 
     rows: list[dict[str, Any]] = []
     previous_revenue = revenue if revenue is not None and revenue > 0 else None
@@ -150,12 +225,12 @@ def calculate_forecast(
             projected_net_income / projected_revenue
             if projected_net_income is not None
             and projected_revenue is not None
-            and projected_revenue != 0
+            and projected_revenue != 0 and (basis or {}).get("amount_unit")
             else None
         )
         eps = (
-            projected_net_income / shares_outstanding
-            if projected_net_income is not None
+            projected_net_income / shares_outstanding * scale
+            if projected_net_income is not None and scale is not None
             and shares_outstanding is not None
             and shares_outstanding > 0
             else None
@@ -164,10 +239,10 @@ def calculate_forecast(
             positive_eps_count += 1
         price_low = eps * float(item["pe_low"]) if eps is not None and eps > 0 else None
         price_high = eps * float(item["pe_high"]) if eps is not None and eps > 0 else None
-        cagr_low = _cagr(price_low, current_price, year_offset)
-        cagr_high = _cagr(price_high, current_price, year_offset)
+        year = fiscal_year + year_offset if fiscal_year is not None else None
+        historical = year is not None and year < valuation_date.year
         valuation = _valuation_comparison(
-            year=fiscal_year + year_offset if fiscal_year is not None else None,
+            year=year,
             current_price=current_price,
             eps=eps,
             pe_low=float(item["pe_low"]),
@@ -175,10 +250,22 @@ def calculate_forecast(
             price_low=price_low,
             price_high=price_high,
         )
+        if scale is None and not missing:
+            valuation.update(valuation_status=basis_status, valuation_reason=basis_reason,
+                             valuation_label="币种不一致" if basis_status == "currency_mismatch"
+                             else "口径未知")
+        elif stale_base or future_base or historical:
+            valuation = {**valuation, "valuation_status": "unavailable",
+                         "valuation_label": "年度情景，暂不判断当前估值",
+                         "valuation_reason": "需补齐有效基准财年后再判断当前估值。"}
         rows.append(
             {
                 "year_offset": year_offset,
-                "year": fiscal_year + year_offset if fiscal_year is not None else None,
+                "year": year,
+                "as_of": valuation_date.isoformat(),
+                "target_date": None,
+                "time_basis": "missing_target_date",
+                "historical": historical,
                 "revenue_growth": revenue_growth,
                 "revenue": projected_revenue,
                 "net_income_growth": net_income_growth,
@@ -189,8 +276,8 @@ def calculate_forecast(
                 "pe_high": item["pe_high"],
                 "price_low": price_low,
                 "price_high": price_high,
-                "cagr_low": cagr_low,
-                "cagr_high": cagr_high,
+                "cagr_low": None,
+                "cagr_high": None,
                 **valuation,
             }
         )
@@ -199,10 +286,15 @@ def calculate_forecast(
 
     if not assumptions_complete:
         warnings.append("请填写四个年度的营收增速和净利润增速")
-    if not missing and assumptions_complete and positive_eps_count < FORECAST_YEARS:
+    if (not missing and scale is not None and assumptions_complete
+            and positive_eps_count < FORECAST_YEARS):
         warnings.append("预测 EPS 非正的年度不适用 PE 目标价与 CAGR")
 
     if missing:
+        status = "needs_data"
+    elif scale is None:
+        status = basis_status
+    elif stale_base or future_base:
         status = "needs_data"
     elif not assumptions_complete:
         status = "needs_input"
@@ -213,11 +305,36 @@ def calculate_forecast(
     return status, rows, warnings
 
 
+def _effective_basis(
+    source: Mapping[str, Any], manual: Mapping[str, Any], overrides: Mapping[str, Any],
+    quote_currency: str | None, listing_currency: str,
+) -> dict[str, Any]:
+    income = manual if overrides["net_income"] is not None else source
+    revenue = manual if overrides["revenue"] is not None else source
+    shares = manual if overrides["shares_outstanding"] is not None else source
+    result = dict(income)
+    if any(revenue.get(key) != income.get(key)
+           for key in ("amount_unit", "reporting_currency", "financial_period_end")):
+        result["amount_unit"] = None
+    result.update({key: shares.get(key) for key in
+                   ("share_count_type", "share_count_unit", "share_count_as_of")})
+    result.update(quote_currency=quote_currency, listing_currency=listing_currency,
+                  quote_share_unit=source.get("quote_share_unit") or manual.get("quote_share_unit"),
+                  adr_ratio=source.get("adr_ratio") or manual.get("adr_ratio"))
+    # A replacement price may be denominated in a different currency from the source price.
+    fx = next((basis for basis in (manual, source) if basis.get("fx_rate") is not None
+               and basis.get("reporting_currency") == income.get("reporting_currency")
+               and basis.get("quote_currency") == quote_currency), {})
+    result.update({key: fx.get(key) for key in ("fx_rate", "fx_date", "fx_source")})
+    return result
+
+
 def analysis_response(
     security: Security,
     profile: PEAnalysisProfile | None,
     *,
     now: datetime | None = None,
+    market_data: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     assumptions = profile.assumptions if profile and profile.assumptions else default_assumptions()
     overrides = {
@@ -235,6 +352,8 @@ def analysis_response(
         "revenue": profile.source_revenue if profile else None,
         "net_income": profile.source_net_income if profile else None,
     }
+    source_basis = (profile.source_basis or {}) if profile else {}
+    manual_basis = (profile.override_basis or {}) if profile else {}
     effective_inputs: dict[str, dict[str, Any]] = {}
     for field in ("fiscal_year", "price", "shares_outstanding", "revenue", "net_income"):
         override = overrides[field]
@@ -242,6 +361,34 @@ def analysis_response(
             "value": override if override is not None else source_data[field],
             "provenance": "manual" if override is not None else "auto",
         }
+    price_as_of = (
+        profile.manual_price_updated_at if profile and overrides["price"] is not None
+        else profile.source_fetched_at if profile else None
+    )
+    price_source = (
+        "人工覆盖" if overrides["price"] is not None
+        else profile.source_name if profile else None
+    )
+    original_price = {**effective_inputs["price"], "as_of": price_as_of, "source": price_source}
+    comparison_quote = _current_comparison_quote(security, market_data, now=now)
+    previous_stamp = parse_time(price_as_of)
+    if comparison_quote and (
+        previous_stamp is None or previous_stamp > utc(now or utc_now())
+        or comparison_quote["as_of"] >= previous_stamp
+        or number(effective_inputs["price"]["value"]) is None
+        or effective_inputs["price"]["value"] <= 0
+    ):
+        effective_inputs["price"] = {"value": comparison_quote["price"], "provenance": "market"}
+        price_as_of = comparison_quote["as_of"]
+        price_source = comparison_quote["source"]
+    quote_currency = {
+        "auto": source_basis.get("quote_currency"),
+        "manual": manual_basis.get("quote_currency") or security.currency,
+        "market": security.currency,
+    }[effective_inputs["price"]["provenance"]]
+    basis = _effective_basis(
+        source_basis, manual_basis, overrides, quote_currency, security.currency,
+    )
     status, forecast, warnings = calculate_forecast(
         fiscal_year=effective_inputs["fiscal_year"]["value"],
         current_price=effective_inputs["price"]["value"],
@@ -249,8 +396,10 @@ def analysis_response(
         net_income=effective_inputs["net_income"]["value"],
         shares_outstanding=effective_inputs["shares_outstanding"]["value"],
         assumptions=assumptions,
+        basis=basis,
+        as_of=now,
     )
-    if profile and profile.source_error:
+    if profile and profile.source_error and profile.source_error not in warnings:
         warnings.insert(0, profile.source_error)
     last_row = forecast[-1] if forecast else None
     valuation = _current_valuation(forecast, effective_inputs["price"]["value"])
@@ -265,11 +414,9 @@ def analysis_response(
         "valuation_label": valuation["label"],
         "valuation_year": valuation["year"],
         "current_price": valuation["current_price"],
-        "price_as_of": (
-            profile.manual_price_updated_at
-            if profile and overrides["price"] is not None
-            else profile.source_fetched_at if profile else None
-        ),
+        "price_as_of": price_as_of,
+        "price_source": price_source,
+        "original_price": original_price,
         "price_provenance": effective_inputs["price"]["provenance"],
         "source_status": profile.source_status if profile else "uninitialized",
         "forward_eps": valuation["eps"],
@@ -299,8 +446,13 @@ def analysis_response(
             "fetched_at": profile.source_fetched_at if profile else None,
         },
         "source_data": source_data,
+        "source_basis": source_basis,
+        "override_basis": manual_basis,
+        "valuation_basis": basis,
         "overrides": overrides,
         "effective_inputs": effective_inputs,
+        "comparison_price": {**effective_inputs["price"], "as_of": price_as_of,
+                             "source": price_source, "original_price": original_price},
         "assumptions": assumptions,
         "forecast": forecast,
         "valuation": valuation,
@@ -309,12 +461,30 @@ def analysis_response(
         "refresh_recommended": is_refresh_recommended(profile, now),
         "model_notes": [
             "市值仅展示，不参与估值计算。",
-            "当前估值判断使用第一预测年度 EPS 对应的隐含 PE；第四年用于观察长期目标空间和 CAGR。",
+            "当前估值判断使用未过期年度情景的 EPS；基准财年过旧时暂停判断。",
+            "年度情景没有明确目标日期，不代表未来固定一年至四年的持有期，因此不输出 CAGR。",
             "“偏高/偏低”仅表示相对你填写的盈利与 PE 区间假设，不代表绝对价值判断。",
             "预测期内总股本保持不变，不包含分红、回购、稀释或汇率收益。",
             "15x/20x 是参考表默认假设，不构成投资建议。",
         ],
     }
+
+
+def _current_comparison_quote(
+    security: Security, market: Mapping[str, Any] | None, *, now: datetime | None,
+) -> dict[str, Any] | None:
+    quote = (market or {}).get("quote") or {}
+    price, stamp = number(quote.get("price")), parse_time(quote.get("as_of"))
+    current = utc(now or utc_now())
+    if ((market or {}).get("status") != "ready" or not quote.get("valid")
+            or price is None or price <= 0 or stamp is None or stamp > current
+            or quote.get("currency") != security.currency or quote.get("price_basis") != "raw"
+            or not quote.get("source")):
+        return None
+    age = quote_session_age(security.market, stamp, current)
+    if age is None or age > 1:
+        return None
+    return {"price": price, "as_of": stamp, "source": quote["source"]}
 
 
 def _missing_base_fields(
@@ -336,18 +506,6 @@ def _missing_base_fields(
     if shares_outstanding is None or shares_outstanding <= 0:
         missing.append("总股本")
     return missing
-
-
-def _cagr(target_price: float | None, current_price: float | None, years: int) -> float | None:
-    if (
-        target_price is None
-        or target_price <= 0
-        or current_price is None
-        or current_price <= 0
-        or years <= 0
-    ):
-        return None
-    return (target_price / current_price) ** (1 / years) - 1
 
 
 def _valuation_comparison(
@@ -419,10 +577,12 @@ def _valuation_comparison(
 def _current_valuation(
     forecast: list[dict[str, Any]], current_price: float | None
 ) -> dict[str, Any]:
-    row = forecast[0] if forecast else None
+    row = next((item for item in forecast if item["valuation_status"] in {
+        "basis_unknown", "currency_mismatch"
+    } or (not item.get("historical") and item["valuation_status"] != "unavailable")), None)
     if row is None:
         return {
-            "basis": "first_forecast_year",
+            "basis": "current_or_future_annual_scenario",
             "year": None,
             "current_price": current_price,
             "eps": None,
@@ -435,10 +595,10 @@ def _current_valuation(
             "price_change_high": None,
             "status": "unavailable",
             "label": "暂无法判断",
-            "reason": "缺少第一预测年度数据，暂不能判断当前估值。",
+            "reason": "缺少有效基准财年、当前价或正的年度预测 EPS，暂不能判断当前估值。",
         }
     return {
-        "basis": "first_forecast_year",
+        "basis": "current_or_future_annual_scenario",
         "year": row["year"],
         "current_price": current_price,
         "eps": row["eps"],

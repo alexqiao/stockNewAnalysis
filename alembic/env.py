@@ -6,9 +6,13 @@ from sqlalchemy import engine_from_config, pool
 
 from alembic import context
 from trade_news_analysis import (  # noqa: F401
+    budget_models,
+    company_research_models,
     daily_bar_models,
     decision_models,
+    earnings_models,
     holding_models,
+    recovery_models,
     research_data_models,
     risk_models,
     workflow_models,

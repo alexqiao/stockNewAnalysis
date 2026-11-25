@@ -38,6 +38,14 @@ button:disabled { cursor: wait; opacity: .55; }
 .social-feed { display: grid; gap: 16px; }
 .social-post { overflow-wrap: anywhere; }
 .social-post blockquote { margin: 14px 0; padding: 10px 14px; border-left: 3px solid var(--line); background: var(--paper); color: var(--muted); }
+.social-post .x-post-text { white-space: pre-wrap; }
+.x-post-media { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 16px; margin: 16px 0; }
+.x-post-media figure { margin: 0; min-width: 0; }
+.x-post-media img { display: block; max-width: 100%; max-height: 420px; object-fit: contain; }
+.x-post-media figcaption, .x-content-message { color: var(--muted); font-size: 13px; }
+.x-content-message:empty { display: none; }
+.x-post-links { padding-left: 20px; overflow-wrap: anywhere; }
+.social-post button[data-blocked="true"] { cursor: not-allowed; }
 .review-actions { margin-top: 18px; justify-content: flex-start; flex-wrap: wrap; }
 .card-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .signal-card { position: relative; background: var(--card); border: 1px solid var(--line); padding: 20px; min-height: 300px; }
@@ -308,3 +316,17 @@ footer { padding: 30px 4vw; border-top: 1px solid var(--line); color: var(--mute
 .holdings-connect label { display: grid; gap: 6px; }
 .holdings-connect input { width: 120px; }
 #holdings-panel .metric strong { font-size: clamp(1.1rem, 2vw, 1.7rem); }
+
+.company-research, .company-summary { min-width: 0; overflow-wrap: anywhere; }
+.company-research .table-scroll { overflow-x: auto; }
+.company-research table { min-width: 680px; }
+.company-research pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.company-profile-grid, .company-checkpoint { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 14px; margin: 16px 0; }
+.company-profile-grid label, .company-checkpoint label { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.company-profile-grid textarea, .company-checkpoint input, .company-checkpoint select { width: 100%; min-width: 0; }
+.company-checkpoint { padding: 14px; border: 1px solid var(--line); border-radius: 8px; }
+.company-summary strong { font-size: 1.12rem; }
+.impact-row > * { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .impact-row { grid-template-columns: minmax(0, 1fr); }
+}

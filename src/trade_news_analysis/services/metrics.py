@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 from math import sqrt
-from typing import Any, cast
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -18,11 +18,15 @@ from .normalization import ensure_aware
 from .scoring import (
     FRESHNESS_RULE_VERSION,
     LEGACY_FRESHNESS_RULE_VERSION,
+    SCORING_VERSION,
     evidence_rule_version,
     freshness_rule_version,
+    scoring_rule_version,
+    signal_rank_key,
 )
 
 MetricRow = tuple[SignalOutcome, SecuritySignalSnapshot, Security]
+Candidate = tuple[SecuritySignalSnapshot, Security]
 
 
 def _entry_key(row: MetricRow) -> tuple[int, int, datetime]:
@@ -44,15 +48,48 @@ def _period_key(row: MetricRow) -> tuple[str, int, datetime]:
     return row[2].market, row[1].horizon, _entry_key(row)[2]
 
 
-def _deduplicate_decisions(rows: list[MetricRow]) -> list[MetricRow]:
-    """Keep the last signal state targeting each security's actual entry session."""
-    latest: dict[tuple[int, int, datetime], MetricRow] = {}
+def _entry_ranks(
+    rows: list[MetricRow], candidates: list[Candidate],
+) -> dict[SecuritySignalSnapshot, int | None]:
+    """Replay known states at each entry open, including candidates without outcomes."""
+    if not rows:
+        return {}
+    periods: dict[tuple[str, int], dict[datetime, list[MetricRow]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     for row in rows:
-        key = _entry_key(row)
-        current = latest.get(key)
-        if current is None or ensure_aware(row[1].as_of) > ensure_aware(current[1].as_of):
-            latest[key] = row
-    return list(latest.values())
+        market, horizon, day = _period_key(row)
+        periods[market, horizon][day].append(row)
+    histories: dict[tuple[str, int], list[Candidate]] = defaultdict(list)
+    for snapshot, security in candidates:
+        histories[security.market, snapshot.horizon].append((snapshot, security))
+
+    ranks: dict[SecuritySignalSnapshot, int | None] = {}
+    for key, days in periods.items():
+        history = sorted(histories[key], key=lambda pair: ensure_aware(pair[0].as_of))
+        latest: dict[int, SecuritySignalSnapshot] = {}
+        index = 0
+        for day in sorted(days):
+            entries = days[day]
+            cutoff = min(ensure_aware(out.baseline_at or snap.as_of) for out, snap, _ in entries)
+            while index < len(history) and ensure_aware(history[index][0].as_of) < cutoff:
+                snapshot, security = history[index]
+                latest[security.id] = snapshot
+                index += 1
+            # Some legacy outcomes explicitly entered at the snapshot timestamp.
+            for _, snapshot, security in entries:
+                if ensure_aware(snapshot.as_of) == cutoff:
+                    latest[security.id] = snapshot
+            positions: dict[SecuritySignalSnapshot, int] = {}
+            for side in ("bullish", "bearish"):
+                ordered = sorted((snap for snap in latest.values()
+                                  if snap.direction == side and snap.rank is not None),
+                                 key=signal_rank_key)
+                positions.update((snap, rank) for rank, snap in enumerate(ordered, 1))
+            for _, snapshot, security in entries:
+                if latest.get(security.id) is snapshot:
+                    ranks[snapshot] = positions.get(snapshot)
+    return ranks
 
 
 def _correlation(pairs: list[tuple[float, float]]) -> float | None:
@@ -127,7 +164,8 @@ def _rank_ic_summary(rows: list[MetricRow]) -> dict[str, Any]:
 
 def _summarize(
     rows: list[MetricRow],
-    rank_ic_rows: list[MetricRow] | None = None,
+    rank_ic_rows: list[MetricRow],
+    ranks: dict[SecuritySignalSnapshot, int | None],
 ) -> dict[str, Any]:
     n = len(rows)
     limit_rows = [
@@ -135,12 +173,21 @@ def _summarize(
         for outcome, _, security in rows
         if security.market == "A" and outcome.limit_up_hit is not None
     ]
-    rank_pairs = [
-        (float(snapshot.rank), outcome.excess_return_pct)
-        for outcome, snapshot, _ in rows
-        if snapshot.rank is not None
-    ]
-    correlation = _correlation(rank_pairs)
+    rank_groups: dict[tuple[Any, ...], list[tuple[float, float]]] = defaultdict(list)
+    directional_returns = []
+    for row in rows:
+        outcome, snapshot, _ = row
+        sign = {"bullish": 1, "bearish": -1}.get(snapshot.direction)
+        if sign is not None:
+            aligned = sign * outcome.excess_return_pct
+            directional_returns.append(aligned)
+            rank = ranks[snapshot]
+            if rank is not None:
+                rank_groups[(*_period_key(row), snapshot.direction)].append(
+                    (float(rank), aligned)
+                )
+    correlations = [-value for pairs in rank_groups.values()
+                    if (value := _correlation(pairs)) is not None]
     return {
         "sample_size": n,
         "decision_periods": len({_period_key(row) for row in rows}),
@@ -148,38 +195,60 @@ def _summarize(
         "average_excess_return_pct": (
             sum(outcome.excess_return_pct for outcome, _, _ in rows) / n if n else None
         ),
-        "rank_correlation": -correlation if correlation is not None else None,
+        "average_directional_excess_return_pct": (
+            sum(directional_returns) / len(directional_returns) if directional_returns else None
+        ),
+        "rank_correlation": sum(correlations) / len(correlations) if correlations else None,
+        "rank_correlation_periods": len(correlations),
         "limit_up_hit_rate": (
             sum(int(value) for value in limit_rows) / len(limit_rows) if limit_rows else None
         ),
-        **_rank_ic_summary(rank_ic_rows if rank_ic_rows is not None else rows),
+        **_rank_ic_summary(rank_ic_rows),
     }
 
 
-def _version_metrics(raw_rows: list[MetricRow], top_k: int) -> dict[str, Any]:
-    all_rows = _deduplicate_decisions(raw_rows)
-    rows = [
-        row
-        for row in all_rows
-        if row[1].rank is not None and row[1].rank <= top_k
+def _version_metrics(
+    raw_rows: list[MetricRow], top_k: int, candidates: list[Candidate] | None = None,
+    security_id: int | None = None, since: datetime | None = None,
+) -> dict[str, Any]:
+    ranks = _entry_ranks(raw_rows, candidates if candidates is not None else [
+        (snapshot, security) for _, snapshot, security in raw_rows
+    ])
+    all_rows = [
+        row for row in raw_rows if row[1] in ranks
+        and (security_id is None or row[2].id == security_id)
+        and (since is None or ensure_aware(row[1].as_of) >= ensure_aware(since))
     ]
+    rows = [row for row in all_rows if (rank := ranks[row[1]]) is not None and rank <= top_k]
     markets = {
         name: _summarize(
             [row for row in rows if row[2].market == name],
             [row for row in all_rows if row[2].market == name],
+            ranks,
         )
         for name in ("A", "HK", "US")
     }
     return {
-        **_summarize(rows, all_rows),
+        **_summarize(rows, all_rows, ranks),
         "top_k": top_k,
-        "scoring_version": "v2",
+        "top_k_scope": "per_market_horizon_direction",
+        "scoring_version": SCORING_VERSION,
         "evidence": (
             "sufficient"
             if len(rows) >= 30 and len({_period_key(row) for row in rows}) >= 20
             else "insufficient"
         ),
         "by_market": markets,
+        "by_direction": {
+            side: _summarize([row for row in rows if row[1].direction == side],
+                             [row for row in all_rows if row[1].direction == side], ranks)
+            for side in ("bullish", "bearish")
+        },
+        "ranking_note": (
+            "Top-K 按市场、周期、入场日和方向，以入场时各股最新可用快照排序。"
+            "排序相关性在市场、周期、入场日和方向内计算后平均；看空按下跌幅度排序。"
+            "方向折算超额变化为方向符号乘标的超额收益，不是做空、减仓或组合收益。"
+        ),
     }
 
 
@@ -191,24 +260,36 @@ def build_metrics(
     since: datetime | None = None,
     top_k: int = 10,
 ) -> dict[str, Any]:
+    if not 1 <= top_k <= 100:
+        raise ValueError("top_k 必须介于 1 和 100")
     query = (
-        select(SignalOutcome, SecuritySignalSnapshot, Security)
-        .join(SecuritySignalSnapshot, SignalOutcome.snapshot_id == SecuritySignalSnapshot.id)
-        .join(Security, SecuritySignalSnapshot.security_id == Security.id)
+        select(SecuritySignalSnapshot, Security, SignalOutcome)
+        .join(SecuritySignalSnapshot.security)
+        .outerjoin(SecuritySignalSnapshot.outcome)
     )
-    if security_id:
-        query = query.where(Security.id == security_id)
     if market:
         query = query.where(Security.market == market)
     if horizon:
         query = query.where(SecuritySignalSnapshot.horizon == horizon)
-    if since:
-        query = query.where(SecuritySignalSnapshot.as_of >= since)
-    raw_rows = cast(list[MetricRow], list(session.execute(query).tuples().all()))
     versions: dict[str, list[MetricRow]] = {"legacy-v1": [], EVALUATION_VERSION: []}
-    for row in raw_rows:
-        if "decision_score" in (row[1].components or {}):
-            versions.setdefault(row[0].evaluation_version, []).append(row)
+    candidates: dict[tuple[str, str, str], list[Candidate]] = defaultdict(list)
+    withdrawals: list[Candidate] = []
+    for snapshot, security, outcome in session.execute(query):
+        components = snapshot.components or {}
+        if "decision_score" not in components:
+            continue
+        key = (evidence_rule_version(components), freshness_rule_version(components),
+               scoring_rule_version(components))
+        if (snapshot.direction == "neutral" and not snapshot.evidence_event_ids
+                and components.get("events") == []):
+            # A withdrawal clears the security even if the scorer has since been upgraded.
+            withdrawals.append((snapshot, security))
+        else:
+            candidates[key].append((snapshot, security))
+        if outcome is not None:
+            versions.setdefault(outcome.evaluation_version, []).append(
+                (outcome, snapshot, security)
+            )
     grouped = {}
     for version, rows in versions.items():
         rule_rows: dict[str, list[MetricRow]] = {"legacy-v1": [], EVIDENCE_RULE_VERSION: []}
@@ -225,11 +306,30 @@ def build_metrics(
             }
             for row in items:
                 freshness_rows.setdefault(freshness_rule_version(row[1].components), []).append(row)
-            by_freshness = {
-                freshness: {**_version_metrics(records, top_k), "evidence_rule_version": rule,
-                            "evaluation_version": version, "freshness_rule_version": freshness}
-                for freshness, records in freshness_rows.items()
-            }
+            by_freshness = {}
+            for freshness, records in freshness_rows.items():
+                by_score_rows: dict[str, list[MetricRow]] = {SCORING_VERSION: []}
+                for record in records:
+                    by_score_rows.setdefault(scoring_rule_version(record[1].components), []).append(
+                        record
+                    )
+                by_scoring = {
+                    score_version: {
+                        **_version_metrics(
+                            score_rows, top_k, candidates[rule, freshness, score_version]
+                            + withdrawals,
+                            security_id, since,
+                        ),
+                        "scoring_version": score_version,
+                        "evidence_rule_version": rule,
+                        "evaluation_version": version,
+                        "freshness_rule_version": freshness,
+                    }
+                    for score_version, score_rows in by_score_rows.items()
+                }
+                by_freshness[freshness] = {
+                    **by_scoring[SCORING_VERSION], "by_scoring_version": by_scoring,
+                }
             by_rule[rule] = {
                 **by_freshness[primary_freshness], "by_freshness_rule_version": by_freshness,
             }

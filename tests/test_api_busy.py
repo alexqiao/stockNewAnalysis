@@ -43,13 +43,30 @@ def pending_post(session_factory: SessionFactory) -> tuple[int, int]:
         return post.id, evidence.id
 
 
+@pytest.fixture
+def recent_pending_post(
+    session_factory: SessionFactory, pending_post: tuple[int, int],
+) -> tuple[int, int]:
+    with session_factory() as session:
+        article = Article(
+            fingerprint="busy-recent-news", canonical_url="https://example.test/busy-recent",
+            source="fixture", title="Recent company order", story_cluster_id="busy-recent",
+            published_at=datetime.now(UTC),
+        )
+        session.add(article)
+        session.flush()
+        session.add(EventArticle(event_id=pending_post[1], article_id=article.id))
+        session.commit()
+    return pending_post
+
+
 @pytest.mark.parametrize("status", ["complete", "error"])
 def test_busy_reanalysis_preserves_previous_event_state(
-    busy_client: tuple[TestClient, PipelineCoordinator], pending_post: tuple[int, int],
+    busy_client: tuple[TestClient, PipelineCoordinator], recent_pending_post: tuple[int, int],
     session_factory: SessionFactory, monkeypatch: pytest.MonkeyPatch, status: str,
 ) -> None:
     client, coordinator = busy_client
-    _, event_id = pending_post
+    _, event_id = recent_pending_post
     with session_factory() as session:
         evidence = session.get(Event, event_id)
         assert evidence is not None
@@ -73,11 +90,11 @@ def test_busy_reanalysis_preserves_previous_event_state(
 
 
 def test_accepted_reanalysis_leaves_status_change_to_worker(
-    busy_client: tuple[TestClient, PipelineCoordinator], pending_post: tuple[int, int],
+    busy_client: tuple[TestClient, PipelineCoordinator], recent_pending_post: tuple[int, int],
     session_factory: SessionFactory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, coordinator = busy_client
-    _, event_id = pending_post
+    _, event_id = recent_pending_post
     submitted: list[int] = []
     monkeypatch.setattr(coordinator, "submit_analysis", submitted.append)
     response = client.post(f"/api/v1/events/{event_id}/analyses")
@@ -187,12 +204,12 @@ def test_withdrawing_x_evidence_rebuilds_without_automatic_model_call(
 
 
 def test_busy_decision_notice_survives_page_reload_and_reanalysis_can_retry(
-    busy_client: tuple[TestClient, PipelineCoordinator], pending_post: tuple[int, int],
+    busy_client: tuple[TestClient, PipelineCoordinator], recent_pending_post: tuple[int, int],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     playwright_api = pytest.importorskip("playwright.sync_api")
     client, coordinator = busy_client
-    post_id, event_id = pending_post
+    post_id, event_id = recent_pending_post
     state = {"busy": True}
 
     def submit(_identifier: int) -> None:
@@ -229,7 +246,10 @@ def test_busy_decision_notice_survives_page_reload_and_reanalysis_can_retry(
             page.goto("http://busy.test/x")
             card = page.locator(f"#post-{post_id}")
             card.locator('[data-decision="promote"]').click()
-            playwright_api.expect(card.locator(".direction")).to_have_text("promoted")
+            playwright_api.expect(card.locator(".direction")).to_have_text("已纳入")
+            playwright_api.expect(card.locator(".direction")).to_have_attribute(
+                "data-screening-status", "promoted",
+            )
             playwright_api.expect(page.locator("#decision-message")).to_contain_text("人工决定已保存")
             playwright_api.expect(page.locator("#decision-message")).to_contain_text("后台正忙")
             playwright_api.expect(page.locator("#decision-message")).to_contain_text("重新分析")

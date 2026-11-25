@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 import feedparser
 from investormate import Stock
@@ -18,6 +19,7 @@ from investormate import Stock
 from ..config import Settings
 from ..models import Security
 from .normalization import (
+    BLS_EMPLOYMENT_SOURCE,
     NormalizedArticle,
     clean_text,
     json_safe,
@@ -26,6 +28,7 @@ from .normalization import (
     normalize_url,
     normalize_yfinance_item,
     parse_datetime,
+    provider_record_id,
 )
 from .providers import TushareClient, YahooMarketDataProvider
 
@@ -127,7 +130,7 @@ class BlsEmploymentSituationSource:
 
     markets: tuple[str, ...] = ("A", "HK", "US")
     coverage = "broad"
-    name = "BLS Employment Situation"
+    name = BLS_EMPLOYMENT_SOURCE
     base_url = "https://api.bls.gov/publicAPI/v2/timeseries/data"
     payroll_series = "CES0000000001"
     unemployment_series = "LNS14000000"
@@ -237,9 +240,17 @@ class BlsEmploymentSituationSource:
             f" {abs(change_ten_thousands):.1f} 万{unemployment_text}。"
             "该数据是已发布的宏观实测值；缺少市场一致预期时，不应仅凭实际值判断个股方向。"
         )
-        fingerprint_values = (
-            f"{year}-M{month:02d}:{payroll_level}:{previous_level}:{unemployment_rate}"
-        )
+        revisions = {}
+        for series, row in (("payroll", latest), ("previous", previous),
+                            ("unemployment", unemployment)):
+            if row:
+                notes = sorted({
+                    clean_text(f"{note.get('code') or ''} {note.get('text') or ''}")
+                    for note in row.get("footnotes") or [] if isinstance(note, dict)
+                } - {""})
+                vintage = clean_text(row.get("vintage") or row.get("revision"))
+                if notes or vintage:
+                    revisions[series] = {"footnotes": notes, "vintage": vintage}
         return SourceResult(
             source=self.name,
             articles=[
@@ -248,7 +259,8 @@ class BlsEmploymentSituationSource:
                     title=title,
                     summary=summary,
                     url="https://www.bls.gov/news.release/empsit.nr0.htm",
-                    published_at=current,
+                    published_at=None,
+                    fetched_at=current,
                     raw_data={
                         "provider": "U.S. Bureau of Labor Statistics",
                         "reference_year": year,
@@ -258,8 +270,9 @@ class BlsEmploymentSituationSource:
                         "payroll_change_thousands": change_thousands,
                         "unemployment_series": self.unemployment_series,
                         "unemployment_rate": unemployment_rate,
+                        **({"revisions": revisions} if revisions else {}),
                     },
-                    fingerprint_hint=f"bls-employment:{fingerprint_values}",
+                    fingerprint_hint=f"bls-employment:{year}-M{month:02d}",
                 )
             ],
         )
@@ -322,6 +335,7 @@ class FinnhubCompanyNewsSource:
                     published_at=published,
                     hinted_symbols={self.security.symbol},
                     raw_data=json_safe(row),
+                    provider_record_id=provider_record_id("finnhub", row.get("id")),
                 )
             )
         return SourceResult(source=self.name, articles=articles)
@@ -553,7 +567,8 @@ class TushareNewsSource:
         )
 
     def fetch(self) -> SourceResult:
-        end = datetime.now(UTC)
+        local_zone = ZoneInfo("Asia/Shanghai")
+        end = datetime.now(local_zone)
         start = end - timedelta(hours=2)
         articles: list[NormalizedArticle] = []
         for source in ("sina", "eastmoney", "cls"):
@@ -564,13 +579,17 @@ class TushareNewsSource:
                     "start_date": start.strftime("%Y-%m-%d %H:%M:%S"),
                     "end_date": end.strftime("%Y-%m-%d %H:%M:%S"),
                 },
-                "datetime,content,title,channels",
             )
             for row in rows:
                 title = str(row.get("title") or row.get("content") or "")[:500].strip()
                 if not title:
                     continue
-                published = datetime.fromisoformat(str(row["datetime"])).replace(tzinfo=UTC)
+                timestamp = row.get("datetime")
+                published = datetime.fromisoformat(str(timestamp)) if timestamp else None
+                if published is not None:
+                    if published.tzinfo is None:
+                        published = published.replace(tzinfo=local_zone)
+                    published = published.astimezone(UTC)
                 articles.append(
                     NormalizedArticle(
                         source=f"Tushare:{source}",
@@ -579,6 +598,8 @@ class TushareNewsSource:
                         url="",
                         published_at=published,
                         raw_data=row,
+                        provider_record_id=provider_record_id("tushare", row.get("id"),
+                                                              row.get("news_id")),
                     )
                 )
         return SourceResult(source=self.name, articles=articles)

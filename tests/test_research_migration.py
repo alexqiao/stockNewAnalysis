@@ -36,10 +36,17 @@ def test_frozen_research_migration_preserves_original_schema_and_events(
             )
         }
         inspector = inspect(engine)
-        later_tables = {"action_validation_states", "signal_evaluation_audits"}
+        later_tables = {
+            "action_validation_states", "signal_evaluation_audits", "event_proof_revisions",
+        }
         later_columns = {
-            "research_action_tasks": {"revision", "review_due_manual"},
-            "x_research_claims": {"revision"},
+            "research_action_tasks": {
+                "revision", "review_due_manual", "review_anchor_at",
+                "review_deadline_status", "review_deadline_note",
+            },
+            "x_research_claims": {
+                "revision", "review_due_manual", "review_deadline_status", "review_deadline_note",
+            },
         }
         for mapper in Base.registry.mappers:
             if mapper.class_.__module__ in modules:

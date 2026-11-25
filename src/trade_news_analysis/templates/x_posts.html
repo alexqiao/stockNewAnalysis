@@ -6,10 +6,35 @@
   <div class="panel-heading"><div><h1>博主动态</h1><p class="lead">全部帖子先进入收件箱；只有可核实且有市场增量的内容才进入事件分析。</p></div><div class="actions"><a class="secondary button-link" href="/x/accounts">配置博主</a><button id="run-x" class="primary">立即抓取</button></div></div>
 </section>
 <div class="notice"><strong>采集覆盖：{{ collection.fresh_accounts }} / {{ collection.active_accounts }} 个账号近期成功</strong>{% if collection.gaps %}<p>{{ collection.gaps|join("；") }}</p><a href="/status">查看失败原因与运行状态</a>{% endif %}</div>
+{% if llm_enabled is defined and not llm_enabled %}<p class="notice" data-x-model-note>模型筛选已暂停，已采集原文仍可阅读。补抓正文不会调用模型；恢复模型后才能继续自动分类与分析。</p>{% elif llm_configured is defined and not llm_configured %}<p class="notice" data-x-model-note>模型尚未配置，已采集原文仍可阅读。补抓正文不会调用模型。</p>{% endif %}
 <form class="filters" method="get"><label>账号<select name="account_id"><option value="">全部</option>{% for account in accounts %}<option value="{{ account.id }}"{% if selected_account_id == account.id %} selected{% endif %}>@{{ account.handle }}</option>{% endfor %}</select></label><label>状态<select name="screening_status"><option value="">全部</option>{% for value, label in [("review", "待审核"), ("promoted", "已纳入"), ("context", "仅参考"), ("ignored", "已忽略"), ("pending", "待筛选")] %}<option value="{{ value }}"{% if selected_status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label><button class="secondary" type="submit">筛选</button></form>
 <div id="message" class="notice hidden" role="status" aria-live="polite"></div>
 <div id="decision-message" class="notice hidden" role="status" aria-live="polite"></div>
-<section class="social-feed">{% for post in posts %}<article class="news-card social-post" id="post-{{ post.id }}" data-id="{{ post.id }}"><div class="meta"><span>@{{ post.account.handle }} · {{ post.account.account_type }}</span><span>{{ post.published_at }}</span></div><div class="signals"><span class="direction {{ post.screening_status }}">{{ post.screening_status }}</span><span class="tag">{{ post.screening.classification or "未分类" }}</span>{% for theme in post.screening.themes or [] %}<span class="tag">{{ theme }}</span>{% endfor %}</div>{% if post.is_truncated %}<p class="notice">正文未完整：这是页面展示的摘要，请打开原帖核对完整内容。</p>{% endif %}<p>{{ post.text or "（无文字，仅媒体）" }}</p>{% if post.quoted_text %}<blockquote>引用 @{{ post.quoted_author_handle }}：{{ post.quoted_text }}</blockquote>{% endif %}{% if post.screening.claim_summary %}<p class="muted"><strong>筛选摘要：</strong>{{ post.screening.claim_summary }}</p>{% endif %}<div class="meta"><a class="external" href="{{ post.url }}" target="_blank" rel="noopener noreferrer">查看原帖 ↗</a><span>{{ post.media|length }} 个媒体 · {{ post.external_links|length }} 个外链</span></div><div class="actions review-actions"><button class="primary decision" data-decision="promote">纳入分析</button><button class="secondary decision" data-decision="context">仅作参考</button><button class="secondary decision" data-decision="ignore">忽略</button>{% if post.related_event_id %}<a href="/events/{{ post.related_event_id }}">关联事件 #{{ post.related_event_id }}</a>{% endif %}</div></article>{% else %}<div class="empty">尚无帖子。点击“立即抓取”读取博主动态；若采集失败，请到运行状态页查看原因。</div>{% endfor %}</section>
+<section class="social-feed">{% for post in posts %}
+<article class="news-card social-post" id="post-{{ post.id }}" data-id="{{ post.id }}">
+  {% set incomplete = post.content_missing or post.is_truncated or post.content_access == 'subscription_required' %}
+  {% set fetch = post.content_fetch|default({}, true) %}
+  <div class="meta"><span>@{{ post.account.handle }} · {{ post.account.account_type }}</span><span>{{ post.published_at }}</span></div>
+  <div class="signals"><span class="direction {{ post.screening_status }}" data-screening-status="{{ post.screening_status }}">{{ post.screening_status_label|default({'pending':'已采集，待筛选','review':'待人工审核','promoted':'已纳入分析','context':'仅作参考','ignore':'已忽略','ignored':'已忽略'}.get(post.screening_status, '状态待核对'), true) }}</span>{% if post.content_missing %}<span class="tag">正文待补抓</span>{% endif %}{% if post.screening.classification and not post.content_missing %}<span class="tag">{{ {'fact':'事实主张','opinion':'观点','prediction':'预测','rumor':'未证实消息','irrelevant':'无关内容','promotion':'推广内容'}.get(post.screening.classification, post.screening.classification) }}</span>{% elif post.content_missing %}<span class="tag">未完成筛选</span>{% endif %}{% for theme in post.screening.themes or [] %}<span class="tag">{{ theme }}</span>{% endfor %}</div>
+  {% if post.screening_note %}<p class="muted" data-screening-note>{{ post.screening_note }}</p>{% endif %}
+  {% if post.content_access == 'subscription_required' %}<p class="notice" data-content-access>原帖有订阅访问限制。补抓只尝试当前采集方式有权访问的内容；公开模式通常只能获取摘要，不会解除订阅限制。可打开原帖核对自己的访问权限。</p>{% endif %}
+  {% if post.is_truncated %}<p class="notice">来源仅返回部分正文，尚未取得完整内容；以下是已采集的原文片段，请打开原帖核对。</p>{% endif %}
+  <p class="x-post-text">{% if post.text %}{{ post.text }}{% elif post.quoted_text %}（无附加正文，引用内容见下方）{% elif post.media %}（已获取媒体信息，正文尚未获取；暂不判断内容相关性）{% else %}（正文尚未获取，可尝试补抓）{% endif %}</p>
+  {% if post.quoted_text %}<blockquote class="x-post-text">引用 @{{ post.quoted_author_handle }}：{{ post.quoted_text }}</blockquote>{% endif %}
+  {% if post.media %}<div class="x-post-media" aria-label="原帖媒体">{% for media in post.media %}
+    {% set media_url = media.url|default('', true) %}
+    {% set preview = media.poster|default(media.preview_image_url|default(media_url, true), true) %}
+    <figure>{% if preview is string and preview.startswith('https://pbs.twimg.com/') and media.type in ['image', 'photo', 'video'] %}<a href="{{ media_url if media_url is string and media_url.startswith(('https://', 'http://')) else preview }}" target="_blank" rel="noopener noreferrer"><img src="{{ preview }}" alt="{{ media.alt|default('原帖视频封面' if media.type == 'video' else '原帖图片', true) }}" loading="lazy" referrerpolicy="no-referrer"></a><figcaption>{{ '视频封面；点击查看来源' if media.type == 'video' else '原帖图片；点击查看大图' }}</figcaption>{% elif media_url is string and media_url.startswith(('https://', 'http://')) %}<a href="{{ media_url }}" target="_blank" rel="noopener noreferrer">查看媒体 {{ loop.index }} ↗</a>{% if media.alt %}<figcaption>{{ media.alt }}</figcaption>{% endif %}{% else %}<figcaption>媒体 {{ loop.index }} 暂无可用链接，请查看原帖。</figcaption>{% endif %}</figure>
+  {% endfor %}</div>{% endif %}
+  {% if post.external_links %}<ul class="x-post-links" aria-label="原帖外链">{% for link in post.external_links %}{% if link is string and link.startswith(('https://', 'http://')) %}<li><a href="{{ link }}" target="_blank" rel="noopener noreferrer">{{ link }}</a></li>{% endif %}{% endfor %}</ul>{% endif %}
+  {% if post.screening.claim_summary and not post.content_missing %}<p class="muted"><strong>筛选摘要：</strong>{{ post.screening.claim_summary }}</p>{% endif %}
+  {% if fetch %}<p class="muted" data-content-fetch>{{ {'complete':'正文补抓完成','partial':'补抓后正文仍不完整','failed':'上次补抓失败','restricted':'正文访问受限','stopped':'自动补抓已停止'}.get(fetch.status, '正文补抓记录') }}{% if fetch.message %}：{{ fetch.message }}{% endif %}{% if fetch.attempts %} · 已尝试 {{ fetch.attempts }} 次{% endif %}{% if fetch.last_attempt_at %} · 上次：{{ fetch.last_attempt_at }}{% endif %}{% if fetch.next_retry_at and fetch.status not in ['restricted','stopped'] and post.content_access != 'subscription_required' %} · 最早可再次自动补抓：{{ fetch.next_retry_at }}{% endif %}</p>{% endif %}
+  <div class="meta"><a class="external" href="{{ post.url }}" target="_blank" rel="noopener noreferrer">查看原帖 ↗</a><span>{{ post.media|length }} 个媒体 · {{ post.external_links|length }} 个外链</span></div>
+  {% if incomplete %}<p class="muted" id="post-promote-note-{{ post.id }}">{{ '尚无正文或引用文字' if post.content_missing else ('原帖存在订阅访问限制' if post.content_access == 'subscription_required' else '正文尚未完整') }}，暂不能纳入分析；可先补抓或仅作参考。</p>{% endif %}
+  <p class="x-content-message" data-content-message role="status" aria-live="polite"></p>
+  <div class="actions review-actions"><button type="button" class="secondary" data-refresh-content data-post-action>补抓正文</button><button type="button" class="primary decision" data-decision="promote" data-post-action{% if incomplete %} disabled data-blocked="true" aria-describedby="post-promote-note-{{ post.id }}"{% endif %}>纳入分析</button><button type="button" class="secondary decision" data-decision="context" data-post-action>仅作参考</button><button type="button" class="secondary decision" data-decision="ignore" data-post-action>忽略</button>{% if post.related_event_id %}<a href="/events/{{ post.related_event_id }}">关联事件 #{{ post.related_event_id }}</a>{% endif %}</div>
+</article>
+{% else %}<div class="empty">尚无帖子。点击“立即抓取”读取博主动态；若采集失败，请到运行状态页查看原因。</div>{% endfor %}</section>
 {% endblock %}
 {% block scripts %}<script>
 const message = document.getElementById('message');
@@ -18,6 +43,16 @@ const decisionMessage = document.getElementById('decision-message');
 function showDecisionMessage(text) {
   decisionMessage.textContent = text;
   decisionMessage.classList.remove('hidden');
+}
+function rememberNotice(text) {
+  try { sessionStorage.setItem('x-decision-message', text); return true; }
+  catch (_) { return false; }
+}
+function setPostBusy(card, busy) {
+  card.setAttribute('aria-busy', String(busy));
+  card.querySelectorAll('[data-post-action]').forEach(control => {
+    control.disabled = busy || control.dataset.blocked === 'true';
+  });
 }
 try {
   const saved = sessionStorage.getItem('x-decision-message');
@@ -31,7 +66,7 @@ const xRunMessages = {
   collecting: '正在抓取 X 帖子，抓到的内容会立即保存。',
   queued_screening: '原帖已入库，正在等待模型筛选；可先查看下方内容。',
   screening: '原帖已入库，正在进行模型筛选与分析。',
-  completed: 'X 抓取和筛选流程已结束；各账号结果见采集覆盖和运行状态。',
+  completed: '本轮 X 任务已结束，已保存的原帖可在下方阅读；正文完整性和筛选状态请分别查看。',
   failed: 'X 任务失败，已保存的原帖仍可查看。请到运行状态检查各账号错误后重试。'
 };
 async function xRunRequest(method) {
@@ -76,19 +111,45 @@ runXButton.onclick = async function () {
   }
 };
 monitorXRun(false, false);
+document.querySelectorAll('[data-refresh-content]').forEach(function (button) {
+  button.onclick = async function () {
+    if (button.disabled) return;
+    const card = button.closest('[data-id]');
+    const output = card.querySelector('[data-content-message]');
+    setPostBusy(card, true);
+    output.textContent = '正在读取原帖正文，不会调用模型…';
+    let refreshing = false;
+    try {
+      const data = await window.RunPoller.request('/api/v1/x/posts/' + card.dataset.id + '/refresh-content', {method: 'POST'}, 45000);
+      const notice = data.message || '正文补抓已结束，请核对最新内容与完整性。';
+      output.textContent = notice;
+      if (rememberNotice(notice)) {
+        refreshing = true;
+        window.location.reload();
+      } else {
+        const link = document.createElement('a');
+        link.href = window.location.href;
+        link.textContent = ' 刷新页面查看最新正文';
+        output.append(link);
+      }
+    } catch (error) {
+      output.textContent = '正文补抓结果未确认：' + error.message + ' 原有内容已保留，请刷新页面核对后再重试。';
+    } finally {
+      if (!refreshing) setPostBusy(card, false);
+    }
+  };
+});
 document.querySelectorAll('.decision').forEach(function (button) {
   button.onclick = async function () {
     if (button.disabled) return;
     const card = button.closest('[data-id]');
-    const controls = card.querySelectorAll('.decision');
-    controls.forEach(control => { control.disabled = true; });
+    setPostBusy(card, true);
     let refreshing = false;
     try {
       const data = await window.RunPoller.request('/api/v1/x/posts/' + card.dataset.id + '/decision', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({decision: button.dataset.decision})});
       const notice = data.message || '人工决定已保存。';
       showDecisionMessage(notice);
-      let remembered = false;
-      try { sessionStorage.setItem('x-decision-message', notice); remembered = true; } catch (_) {}
+      const remembered = rememberNotice(notice);
       if (remembered || data.analysis_status !== 'pending') {
         refreshing = true;
         window.location.reload();
@@ -96,7 +157,7 @@ document.querySelectorAll('.decision').forEach(function (button) {
     } catch (error) {
       showDecisionMessage('操作失败：' + error.message);
     } finally {
-      if (!refreshing) controls.forEach(control => { control.disabled = false; });
+      if (!refreshing) setPostBusy(card, false);
     }
   };
 });

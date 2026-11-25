@@ -69,6 +69,80 @@ def test_new_dom_extracts_body_and_exact_snowflake_time() -> None:
     assert post["is_truncated"] is False
 
 
+@pytest.mark.parametrize("body_class", [
+    "max-w-full text-body font-normal text-primary whitespace-pre-wrap wrap-break-word",
+    "whitespace-pre-wrap",
+])
+def test_current_dom_and_fallback_extract_body_without_author_layout(body_class: str) -> None:
+    html = f"""<article>
+      <div class="whitespace-pre-wrap">Pinned</div>
+      <a href="/alice"><div class="whitespace-pre-wrap">Author name</div></a>
+      <div data-testid="User-Name"><div class="whitespace-pre-wrap">@alice</div></div>
+      <a href="/alice/status/{POST_ID}">1h</a>
+      <div class="{body_class}">实际正文 <a href="https://example.com">来源</a></div>
+      <img src="https://pbs.twimg.com/media/test.jpg">
+    </article>"""
+    post = parse_public_profile(html, "alice")[0]
+    assert post["text"] == "实际正文 来源"
+    assert post["content_missing"] is False
+
+
+def test_current_dom_and_fallback_keep_nested_quote_separate() -> None:
+    html = f"""<article><a href="/alice/status/{POST_ID}">1h</a>
+      <div class="whitespace-pre-wrap">作者评论</div>
+      <article><a href="/bob/status/{QUOTE_ID}">2h</a>
+        <div class="whitespace-pre-wrap text-primary">引用正文</div>
+      </article></article>"""
+    post = parse_public_profile(html, "alice")[0]
+    assert post["text"] == "作者评论"
+    assert post["quoted_text"] == "引用正文"
+    assert post["quoted_author_handle"] == "bob"
+
+
+@pytest.mark.parametrize("source_first", [False, True])
+def test_video_source_link_does_not_become_main_post_or_quote(source_first: bool) -> None:
+    source = (
+        '<div class="group/controls absolute">'
+        f'<a href="/bob/status/{QUOTE_ID}">Video source</a></div>'
+    )
+    main = (
+        f'<div class="whitespace-pre-wrap text-primary">主帖正文</div>'
+        f'<a href="/alice/status/{POST_ID}">3:17 PM · Nov 11, 2024</a>'
+    )
+    html = f'<article>{source + main if source_first else main + source}</article>'
+    post = parse_public_profile(html, "alice")[0]
+    assert post["url"] == f"https://x.com/alice/status/{POST_ID}"
+    assert post["text"] == "主帖正文"
+    assert post["post_type"] == "original"
+    assert post["quoted_post_id"] is None
+
+
+def test_media_carousel_source_link_is_not_a_post_or_quote() -> None:
+    html = f"""<article>
+      <div class="whitespace-pre-wrap text-primary">主帖正文</div>
+      <div class="scrollbar-hide overflow-x-auto snap-x">
+        <div class="absolute bottom-3"><a href="/bob/status/{QUOTE_ID}">Video source</a></div>
+      </div>
+      <a href="/alice/status/{POST_ID}">3:17 PM · Nov 11, 2024</a>
+      <a href="/alice/status/{POST_ID}" aria-current="page">11.1K Views</a>
+    </article>"""
+    post = parse_public_profile(html, "alice")[0]
+    assert post["url"] == f"https://x.com/alice/status/{POST_ID}"
+    assert post["text"] == "主帖正文"
+    assert post["post_type"] == "original"
+    assert post["quoted_post_id"] is None
+
+
+def test_canonical_permalink_is_preferred_over_other_status_links_without_time() -> None:
+    html = f"""<article>
+      <a href="/bob/status/{QUOTE_ID}">Linked post</a>
+      <div class="whitespace-pre-wrap text-primary">主帖正文</div>
+      <a href="/alice/status/{POST_ID}" aria-current="page">Views</a>
+    </article>"""
+    post = parse_public_profile(html, "alice")[0]
+    assert post["url"] == f"https://x.com/alice/status/{POST_ID}"
+
+
 def test_old_dom_uses_explicit_time_and_tweet_text() -> None:
     html = f"""<article data-testid="tweet">
       <a href="https://twitter.com/Alice/status/{POST_ID}">
@@ -155,16 +229,77 @@ def test_posts_are_deduplicated_without_dropping_other_valid_posts() -> None:
     assert len(posts) == 1
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_media_snapshot_does_not_discard_captured_body(reverse: bool) -> None:
+    full = article("已采集完整正文")
+    empty = article("").replace("</article>",
+        '<img src="https://pbs.twimg.com/media/test.jpg"></article>')
+    posts = parse_public_profile(empty + full if reverse else full + empty, "alice")
+    assert len(posts) == 1
+    assert posts[0]["text"] == "已采集完整正文"
+    assert posts[0]["content_missing"] is False
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_truncated_snapshot_does_not_replace_complete_body(reverse: bool) -> None:
+    full = article("完整正文")
+    preview = article("这是一段更长的截断摘要<button>Show more</button>")
+    post = parse_public_profile(preview + full if reverse else full + preview, "alice")[0]
+    assert post["text"] == "完整正文"
+    assert post["is_truncated"] is False
+
+
 def test_show_more_is_removed_and_marked_truncated() -> None:
     post = parse_public_profile(article("摘要<button>Show more</button>"), "alice")[0]
     assert post["text"] == "摘要"
     assert post["is_truncated"] is True
 
 
+def test_role_button_show_more_is_removed_and_marked_truncated() -> None:
+    post = parse_public_profile(article('摘要<span role="button">Read more</span>'), "alice")[0]
+    assert post["text"] == "摘要"
+    assert post["is_truncated"] is True
+
+
+def test_quote_line_clamp_class_alone_does_not_prove_text_is_incomplete() -> None:
+    quote = article("完整短引用", "bob", QUOTE_ID).replace(BODY_CLASS, BODY_CLASS + " line-clamp-5")
+    post = parse_public_profile(article("作者评论").replace("</article>",
+        f"{quote}</article>"), "alice")[0]
+    assert post["quoted_text"] == "完整短引用"
+    assert post["is_truncated"] is False
+
+
 def test_subscriber_preview_is_marked_truncated() -> None:
     html = article("订阅摘要…").replace("</article>",
         '<a href="/alice/superfollows/subscribe">Subscribe to unlock</a></article>')
-    assert parse_public_profile(html, "alice")[0]["is_truncated"] is True
+    post = parse_public_profile(html, "alice")[0]
+    assert post["is_truncated"] is True
+    assert post["content_access"] == "subscription_required"
+    assert post["content_access_scope"] == "main"
+
+
+def test_masked_subscription_preview_requires_real_lock_evidence() -> None:
+    body = article("你可以在disc查看摘要…").replace(BODY_CLASS, BODY_CLASS + " mask-body")
+    body = body.replace("</article>",
+        '<a href="/alice/superfollows/subscribe">Subscribe to unlock</a></article>')
+    post = parse_public_profile(body, "alice")[0]
+    assert post["content_access"] == "subscription_required"
+    assert post["text"] == "你可以在disc查看摘要…"
+    ordinary_link = article("完整正文").replace("</article>",
+        '<a href="/alice/superfollows/subscribe">Subscribe</a></article>')
+    ordinary = parse_public_profile(ordinary_link, "alice")[0]
+    assert ordinary["content_access"] == "unknown" and ordinary["is_truncated"] is False
+    assert parse_public_profile(article("句末有省略号…"), "alice")[0]["is_truncated"] is False
+
+
+def test_quote_subscription_lock_is_distinguished_from_main_post() -> None:
+    quote = article("引用摘要", "bob", QUOTE_ID).replace("</article>",
+        '<a href="/bob/superfollows/subscribe">Subscribe to unlock</a></article>')
+    body = article("作者完整评论").replace("</article>", f"{quote}</article>")
+    post = parse_public_profile(body, "alice")[0]
+    assert post["content_access"] == "subscription_required"
+    assert post["content_access_scope"] == "quote"
+    assert post["text"] == "作者完整评论"
 
 
 def test_truncated_quote_marks_parent_for_review() -> None:
@@ -185,6 +320,8 @@ def test_external_links_are_deduplicated_and_safe_schemes_only() -> None:
 def test_media_only_post_is_valid_but_empty_post_is_not() -> None:
     html = article("").replace("</article>",
                                '<img src="https://pbs.twimg.com/media/test.jpg"></article>')
-    assert parse_public_profile(html, "alice")[0]["text"] == ""
+    post = parse_public_profile(html, "alice")[0]
+    assert post["text"] == ""
+    assert post["content_missing"] is True
     with pytest.raises(ValueError):
         parse_public_profile(article(""), "alice")

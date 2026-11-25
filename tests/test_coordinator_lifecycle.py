@@ -35,10 +35,10 @@ def test_manual_work_is_busy_until_done_and_cannot_queue_duplicates(
             for submit in (
                 lambda: coordinator.submit_analysis(1), coordinator.submit_evaluation,
                 lambda: coordinator.submit_pipeline("test"), coordinator.submit_research,
-                coordinator.submit_analysis_retry,
             ):
                 with pytest.raises(PipelineBusyError):
                     submit()
+            assert coordinator.submit_analysis_retry() is None
             release.set()
             future.result(5)
             assert coordinator.busy is False

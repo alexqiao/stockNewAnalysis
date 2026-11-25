@@ -4,14 +4,43 @@ from pathlib import Path
 
 import pytest
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from pytest import MonkeyPatch
 from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session
 
 from alembic import command
 from trade_news_analysis.config import Settings, get_settings
-from trade_news_analysis.db import build_engine, initialize_database
+from trade_news_analysis.db import SCHEMA_REVISION, build_engine, initialize_database
 from trade_news_analysis.models import PEAnalysisProfile, Security, Watchlist
+
+
+def test_pe_basis_migration_preserves_existing_assumptions_and_has_one_head(
+    tmp_path: Path, monkeypatch: MonkeyPatch,
+) -> None:
+    url = f"sqlite:///{tmp_path / 'pe-basis.db'}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    get_settings.cache_clear()
+    config = Config("alembic.ini")
+    engine = build_engine(url)
+    try:
+        assert ScriptDirectory.from_config(config).get_heads() == [SCHEMA_REVISION]
+        command.upgrade(config, "d63b7e2c910a")
+        with engine.begin() as connection:
+            connection.execute(text(
+                "INSERT INTO pe_analysis_profiles (security_id, price_override, assumptions, "
+                "source_name, source_status, updated_at) VALUES "
+                "(1, 88, :assumptions, 'fixture', 'ready', '2026-01-01')"
+            ), {"assumptions": '[{"year_offset":1,"pe_low":12}]'})
+        command.upgrade(config, "head")
+        with Session(engine) as session:
+            profile = session.scalars(select(PEAnalysisProfile)).one()
+            assert profile.price_override == 88
+            assert profile.assumptions == [{"year_offset": 1, "pe_low": 12}]
+            assert profile.source_basis is profile.override_basis is None
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
 
 
 def test_upgrade_handles_tables_created_before_migrations(
@@ -61,7 +90,7 @@ def test_upgrade_handles_tables_created_before_migrations(
         assert "manual_price_updated_at" in profile_columns
         with engine.connect() as connection:
             assert connection.scalar(text("select version_num from alembic_version")) == (
-                "e83f20a7b691"
+                SCHEMA_REVISION
             )
         engine.dispose()
     finally:

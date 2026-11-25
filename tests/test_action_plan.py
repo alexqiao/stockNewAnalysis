@@ -45,6 +45,23 @@ def test_stale_quote_has_concrete_remediation_before_unverified_event() -> None:
     assert event_task["status"] == "pending"
 
 
+@pytest.mark.parametrize("financial_status", ["ready", "needs_data", "not_applicable"])
+def test_current_market_quote_removes_quote_tasks_but_keeps_financial_gaps(
+    financial_status: str,
+) -> None:
+    result = build_watchlist_judgment(None, {
+        "status": financial_status, "valuation_status": "within_range",
+        "current_price": 100, "price_as_of": NOW, "price_provenance": "market",
+        "source_status": "error", "valuation_year": NOW.year,
+    }, holding_status="long", now=NOW, event_checks=[check()])
+    tasks = result["action"]["plan"]["tasks"]
+    assert not any(task["kind"] == "quote" for task in tasks)
+    valuation = next(task for task in tasks if task["kind"] == "valuation")
+    assert "财务基础数据刷新失败" in valuation["detail"]
+    assert "核对盈利数据来源" in valuation["detail"]
+    assert "报价来源" not in valuation["detail"]
+
+
 @pytest.mark.parametrize("horizon,expected,absent", [
     (1, "该利空假设失效", "重新评估减仓或退出"),
     (5, "该利好假设失效", "该利空假设失效"),
@@ -149,3 +166,33 @@ def test_partial_event_preserves_successful_security_verification_tasks() -> Non
     tasks = [item for item in result["tasks"] if item["source_kind"] == "event"]
     assert tasks
     assert all(item["source_id"] == 71 for item in tasks)
+
+
+def test_supported_or_noncritical_conditions_are_not_reintroduced_as_pending_tasks() -> None:
+    result = plan([check(proof_verification={"conditions": [
+        {"text": "已经核实的合同", "status": "supported", "criticality": "critical"},
+        {"text": "无需影响方向的补充金额", "status": "pending", "criticality": "non_critical"},
+        {"text": "被模型省略的旧条件", "status": "pending", "criticality": "critical",
+         "carried_forward": True},
+    ]})])
+    proof = next(item for item in result["tasks"] if item["kind"] == "evidence")
+    assert proof["detail"] == "被模型省略的旧条件"
+    assert proof["reference"].startswith("补充研究：")
+
+
+def test_evidence_tasks_link_only_unresolved_critical_conditions_without_model_rerun() -> None:
+    result = plan([check(proof_verification={"conditions": [
+        {"condition_id": "accepted", "text": "合同已签", "status": "supported",
+         "criticality": "critical"},
+        {"condition_id": "optional", "text": "补充金额", "status": "pending",
+         "criticality": "non_critical"},
+        {"condition_id": "delivery", "text": "核对交付", "status": "pending",
+         "criticality": "critical"},
+        {"condition_id": "cancelled", "text": "合同已取消", "status": "refuted",
+         "criticality": "critical"},
+    ]})])
+    task = next(item for item in result["tasks"] if item["kind"] == "evidence")
+    assert task["condition_ids"] == ["delivery", "cancelled"]
+    assert task["detail"] == "核对交付；合同已取消"
+    assert "保存后更新决策与快照" in task["on_pass"]
+    assert "重新分析" not in task["on_pass"] and "时间" not in task["on_pass"]

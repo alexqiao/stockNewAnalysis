@@ -1,0 +1,41 @@
+{% macro proof_panel(proof) %}
+<section class="analysis-panel" id="event-proof-{{ proof.event_id }}" data-proof-panel="{{ proof.event_id }}">
+  <h3>关键条件核验</h3>
+  <p><strong>{{ {'clear': '关键条件已齐备', 'pending': '关键条件待核验', 'refuted': '当前假设已证伪'}.get(proof.status, '待核验') }}</strong> · 待核验 {{ proof.critical_pending_count }} 项 · 已证伪 {{ proof.critical_refuted_count }} 项</p>
+  <p class="muted">首次披露时间与关键条件分别核验。勾选任务完成不会补齐证据；重新分析会保留尚未解决的条件。</p>
+  {% for condition in proof.conditions %}
+  <article class="social-context-post" id="event-proof-{{ proof.event_id }}-{{ condition.condition_id }}">
+    <h4>{{ condition.text }}</h4>
+    <p>{{ {'pending': '待核验', 'supported': '有证据支持', 'refuted': '有证据证伪'}.get(condition.status, '待核验') }} · {{ '关键条件' if condition.criticality == 'critical' else '非关键条件' }}</p>
+    {% if condition.stale %}<p class="notice">事实或来源已变化，旧核验依据保留供复核，当前需重新核验。</p>{% endif %}
+    {% if condition.carried_forward %}<p class="muted">此条件来自较早的分析，仍需明确处理。</p>{% endif %}
+    <details><summary>核对证据并保存</summary>
+      <form class="research-form" data-proof-review data-method="PUT" data-endpoint="/api/v1/research/events/{{ proof.event_id }}/proof/{{ condition.condition_id }}">
+        <input type="hidden" name="expected_evidence_version" value="{{ proof.evidence_version }}">
+        <input type="hidden" name="expected_revision" value="{{ proof.revision }}">
+        <div class="pe-input-grid">
+          <label>核验结果<select name="status" data-proof-status>{% for value, label in [('pending', '待核验'), ('supported', '有证据支持'), ('refuted', '有证据证伪')] %}<option value="{{ value }}"{% if condition.status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+          <label>是否影响当前判断<select name="criticality"><option value="critical"{% if condition.criticality == 'critical' %} selected{% endif %}>关键条件</option><option value="non_critical"{% if condition.criticality == 'non_critical' %} selected{% endif %}>非关键条件（必须说明理由）</option></select></label>
+        </div>
+        <label>证据 URL（HTTPS）<input name="source_url" type="url" pattern="https://.*" maxlength="2048" value="{{ condition.source_url or '' }}"{% if condition.status != 'pending' %} required{% endif %}></label>
+        <label>对应原文片段<textarea name="source_quote" rows="3" maxlength="4000"{% if condition.status != 'pending' %} required{% endif %}>{{ condition.source_quote or '' }}</textarea></label>
+        <label>判断依据<textarea name="note" rows="2" maxlength="3000" required placeholder="说明证据如何支持或证伪；标为非关键条件时说明原因。">{{ condition.note or '' }}</textarea></label>
+        <label><input type="checkbox" required>我已核对上述依据与当前条件相符</label>
+        <button class="secondary">保存核验并更新判断</button><p role="status" aria-live="polite"></p>
+      </form>
+    </details>
+  </article>
+  {% else %}<p class="muted">当前分析没有列出待核验条件；其他时间、行情和仓位约束仍单独检查。</p>{% endfor %}
+  {% if proof.history %}<details><summary>核验历史（最近 {{ proof.history|length }} 次）</summary>
+    {% for revision in proof.history %}<article class="social-context-post">
+      <h4>修订 #{{ revision.revision }} · {{ revision.recorded_at }}</h4>
+      <p class="muted">{{ '人工核验' if revision.actor == 'manual' else '分析条件同步' }} · 事实版本 {{ revision.evidence_version }}</p>
+      {% for condition in revision.conditions %}<p>{{ condition.text }} · {{ {'pending': '待核验', 'supported': '有证据支持', 'refuted': '有证据证伪'}.get(condition.status, condition.status) }} · {{ '关键' if condition.criticality == 'critical' else '非关键' }}</p>
+      {% if condition.source_quote %}<blockquote>{{ condition.source_quote }}</blockquote>{% endif %}
+      {% if condition.note %}<p>{{ condition.note }}</p>{% endif %}
+      {% if condition.source_url and condition.source_url.startswith('https://') %}<a href="{{ condition.source_url }}" target="_blank" rel="noopener noreferrer">当时的证据出处 ↗</a>{% endif %}
+      {% endfor %}
+    </article>{% endfor %}
+  </details>{% elif proof.conditions %}<a href="/events/{{ proof.event_id }}#event-proof-{{ proof.event_id }}">在事件页查看完整核验记录 ↗</a>{% endif %}
+</section>
+{% endmacro %}

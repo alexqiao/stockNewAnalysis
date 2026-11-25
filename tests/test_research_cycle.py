@@ -23,7 +23,7 @@ from .test_analysis import add_pending_event, completion
 from .test_research_workflow import saved_post, support
 
 
-@pytest.mark.parametrize("change", ["source_changed", "expired"])
+@pytest.mark.parametrize("change", ["source_changed", "source_rescreened", "expired"])
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("capture_actions", [False, True])
 def test_claim_sync_withdraws_analysis_before_recording_action_inputs(
@@ -50,11 +50,25 @@ def test_claim_sync_withdraws_analysis_before_recording_action_inputs(
     security_id = impact.security_id
     original = rebuild_signal_snapshots(session)
     assert any(snapshot.evidence_event_ids == [event.id] for snapshot in original)
-    if change == "source_changed":
+    if change in {"source_changed", "source_rescreened"}:
         XIngestionService._upsert_post(session, post.account, BrowserPost(
             post_id=post.post_id, url=post.url, post_type=post.post_type,
             text=post.text + " Update: contract cancelled.", published_at=post.published_at,
         ))
+        assert post.screening_status == "pending"
+        assert post.screening == {}
+        if change == "source_rescreened":
+            # A fresh screening can retain the original subject alongside the correction.
+            post.screening = {
+                "classification": "fact",
+                "factual_claims": [
+                    "Apple signed a supply contract", "Apple's supply contract was cancelled",
+                ],
+                "claim_summary": "Apple's previously signed supply contract was cancelled",
+                "entities": ["AAPL"], "verification_needs": ["核对解除合同公告"],
+                "horizon": "1w",
+            }
+            post.screening_status = "review"
         session.commit()
 
     reviewed_at = now + timedelta(hours=2) if change == "expired" else now
@@ -73,7 +87,11 @@ def test_claim_sync_withdraws_analysis_before_recording_action_inputs(
                 coordinator.shutdown()
             session.expire_all()
     session.commit()
-    assert claim.status == ("expired" if change == "expired" else "pending")
+    assert claim.status == ("pending" if change == "source_rescreened" else "expired")
+    if change == "source_changed":
+        assert claim.expiration_reason == "source_unavailable"
+    elif change == "expired":
+        assert claim.expiration_reason == "deadline"
     assert event.analysis_stale and event.status == "stale"
     assert event.evidence_version == 1
     assert not impact.is_current

@@ -14,6 +14,9 @@ from trade_news_analysis.services.metrics import _rank_ic_summary, build_metrics
 from trade_news_analysis.services.scoring import (
     FRESHNESS_RULE_VERSION,
     LEGACY_FRESHNESS_RULE_VERSION,
+    LEGACY_SCORING_VERSION,
+    SCORING_VERSION,
+    rebuild_signal_snapshots,
 )
 
 
@@ -31,6 +34,7 @@ def metric_row(
         score=score,
         direction="bullish",
         components={"research_score": score, "decision_score": score,
+                    "scoring_rule_version": SCORING_VERSION,
                     "evidence_rule_version": EVIDENCE_RULE_VERSION,
                     "freshness_rule_version": FRESHNESS_RULE_VERSION},
     )
@@ -106,6 +110,7 @@ def test_build_metrics_uses_full_cross_section_for_rank_ic(session: Session) -> 
             conflict=0,
             rank=rank,
             components={"research_score": score, "decision_score": score,
+                        "scoring_rule_version": SCORING_VERSION,
                     "evidence_rule_version": EVIDENCE_RULE_VERSION,
                     "freshness_rule_version": FRESHNESS_RULE_VERSION},
         )
@@ -165,6 +170,7 @@ def test_build_metrics_excludes_unranked_and_deduplicates_entry_session(
             confidence=0.8,
             rank=1,
             components={"research_score": 20 + offset, "decision_score": 20 + offset,
+                        "scoring_rule_version": SCORING_VERSION,
                         "evidence_rule_version": EVIDENCE_RULE_VERSION,
                         "freshness_rule_version": FRESHNESS_RULE_VERSION},
         )
@@ -197,6 +203,7 @@ def test_build_metrics_excludes_unranked_and_deduplicates_entry_session(
         confidence=0.8,
         rank=None,
         components={"research_score": -20, "decision_score": -20,
+                    "scoring_rule_version": SCORING_VERSION,
                     "evidence_rule_version": EVIDENCE_RULE_VERSION,
                     "freshness_rule_version": FRESHNESS_RULE_VERSION},
     )
@@ -228,6 +235,77 @@ def test_build_metrics_excludes_unranked_and_deduplicates_entry_session(
     assert result["decision_periods"] == 1
 
 
+@pytest.mark.parametrize("rule", [EVIDENCE_RULE_VERSION, "legacy-v1"])
+def test_top_one_replays_competitor_updates_additions_and_withdrawals(
+    session: Session, monkeypatch: pytest.MonkeyPatch, rule: str,
+) -> None:
+    a, b, c = session.scalars(select(Security).where(Security.market == "US")
+                              .order_by(Security.id).limit(3)).all()
+    entry = datetime(2026, 1, 6, 14, 30, tzinfo=UTC)
+    scores = {a.id: 50, b.id: 40}
+    returns = {a.id: 1, b.id: 2, c.id: 3}
+
+    def aggregate(
+        security: Security, horizon: int, at: datetime,
+    ) -> SecuritySignalSnapshot | None:
+        score = scores.get(security.id)
+        if horizon != 5 or score is None:
+            return None
+        return SecuritySignalSnapshot(
+            security_id=security.id, as_of=at, horizon=horizon, direction="bullish",
+            score=score, confidence=0.8, conflict=0, evidence_event_ids=[],
+            components={"decision_score": score, "scoring_rule_version": SCORING_VERSION,
+                        "freshness_rule_version": FRESHNESS_RULE_VERSION,
+                        "evidence_rule_version": rule},
+        )
+
+    def evaluate(snapshot: SecuritySignalSnapshot) -> None:
+        excess = returns[snapshot.security_id]
+        session.add(SignalOutcome(
+            snapshot_id=snapshot.id, evaluation_version=EVALUATION_VERSION,
+            baseline_at=entry, observed_at=entry + timedelta(days=7),
+            entry_price=100, exit_price=100 + excess, benchmark_entry=100, benchmark_exit=100,
+            return_pct=excess, benchmark_return_pct=0, excess_return_pct=excess,
+            predicted_direction="bullish", actual_direction="bullish", correct=True,
+        ))
+        session.commit()
+
+    def report_for(security_id: int | None = None) -> dict[str, Any]:
+        result = build_metrics(session, market="US", horizon=5, top_k=1, security_id=security_id)
+        return result["by_evidence_rule_version"][rule]
+
+    def winner(security: Security) -> None:
+        report = report_for()
+        assert report["sample_size"] == 1
+        assert report["average_excess_return_pct"] == returns[security.id]
+        assert report_for(security.id)["sample_size"] == 1
+
+    monkeypatch.setattr("trade_news_analysis.services.scoring.aggregate_security", aggregate)
+    originals = rebuild_signal_snapshots(session, entry - timedelta(hours=4))
+    for snapshot in originals:
+        evaluate(snapshot)
+    winner(a)
+    scores[b.id] = 60
+    updated, = rebuild_signal_snapshots(session, entry - timedelta(hours=3))
+    evaluate(updated)
+    winner(b)
+    assert report_for(a.id)["sample_size"] == 0
+
+    scores[c.id] = 70
+    added, = rebuild_signal_snapshots(session, entry - timedelta(hours=2))
+    assert report_for()["sample_size"] == 0
+    evaluate(added)
+    winner(c)
+    c.active = False
+    withdrawn, = rebuild_signal_snapshots(session, entry - timedelta(hours=1))
+    assert withdrawn.direction == "neutral" and withdrawn.outcome is None
+    winner(b)
+    scores[a.id] = 90
+    rebuild_signal_snapshots(session, entry + timedelta(minutes=5))
+    winner(b)
+    assert {snap.security_id: snap.rank for snap in originals} == {a.id: 1, b.id: 2}
+
+
 @pytest.mark.parametrize("include_strict", [False, True])
 def test_metrics_keep_evaluation_versions_separate(
     session: Session, include_strict: bool,
@@ -242,7 +320,8 @@ def test_metrics_keep_evaluation_versions_separate(
         snapshot = SecuritySignalSnapshot(
             security_id=security.id, as_of=baseline - timedelta(hours=2 - offset),
             horizon=5, score=70, direction="bullish", rank=1, confidence=0.8,
-            components={"decision_score": 70, "evidence_rule_version": (
+            components={"decision_score": 70, "scoring_rule_version": SCORING_VERSION,
+                        "evidence_rule_version": (
                 EVIDENCE_RULE_VERSION if version == EVALUATION_VERSION else "legacy-v1"
             ), "freshness_rule_version": (
                 FRESHNESS_RULE_VERSION if version == EVALUATION_VERSION
@@ -280,6 +359,7 @@ def test_same_validation_version_never_mixes_evidence_rules(session: Session) ->
     rules = [None, EVIDENCE_RULE_VERSION, "mixed:legacy-v1+original-sources-v2"]
     for offset, rule in enumerate(rules):
         components: dict[str, Any] = {
+            "scoring_rule_version": SCORING_VERSION,
             "decision_score": 70, "freshness_rule_version": FRESHNESS_RULE_VERSION,
         }
         if rule is not None:
@@ -316,6 +396,7 @@ def test_metrics_never_mix_freshness_versions_or_rewrite_legacy(session: Session
     snapshots = []
     for offset, freshness in enumerate((None, FRESHNESS_RULE_VERSION)):
         components: dict[str, Any] = {
+            "scoring_rule_version": SCORING_VERSION,
             "decision_score": 70, "evidence_rule_version": EVIDENCE_RULE_VERSION,
         }
         if freshness is not None:
@@ -345,3 +426,55 @@ def test_metrics_never_mix_freshness_versions_or_rewrite_legacy(session: Session
     assert groups[LEGACY_FRESHNESS_RULE_VERSION]["sample_size"] == 1
     assert groups[LEGACY_FRESHNESS_RULE_VERSION]["average_excess_return_pct"] == -5
     assert "freshness_rule_version" not in snapshots[0].components
+
+
+def test_perfect_bearish_ranking_and_mixed_top_k_are_reported_by_direction() -> None:
+    from trade_news_analysis.services.metrics import _version_metrics
+
+    moment = datetime(2026, 1, 5, 12, tzinfo=UTC)
+    rows = []
+    for identifier, (score, excess, rank) in enumerate(((-90, -9, 1), (-60, -6, 2), (-30, -3, 3))):
+        outcome, snapshot, security = metric_row(str(identifier), score, excess, moment)
+        security.id = identifier + 1
+        snapshot.direction, snapshot.rank = "bearish", rank
+        outcome.correct = True
+        rows.append((outcome, snapshot, security))
+    bearish = _version_metrics(rows, 3)
+    assert bearish["rank_correlation"] == pytest.approx(1)
+    assert bearish["rank_ic_mean"] == pytest.approx(1)
+    assert bearish["by_direction"]["bearish"]["sample_size"] == 3
+    outcome, snapshot, security = metric_row("bull", 90, 9, moment)
+    security.id, snapshot.rank, outcome.correct = 99, 1, True
+    mixed = _version_metrics([rows[0], (outcome, snapshot, security)], 1)
+    assert mixed["sample_size"] == 2 and mixed["top_k_scope"] == "per_market_horizon_direction"
+    assert mixed["average_excess_return_pct"] == 0
+    assert mixed["average_directional_excess_return_pct"] == 9
+    assert mixed["by_direction"]["bullish"]["sample_size"] == 1
+    assert mixed["by_direction"]["bearish"]["sample_size"] == 1
+
+
+def test_new_scoring_metrics_do_not_relabel_or_mix_old_snapshots(session: Session) -> None:
+    moment = datetime(2026, 1, 5, 12, tzinfo=UTC)
+    originals = []
+    for index, score_version in enumerate((None, SCORING_VERSION, "mixed:old+new")):
+        outcome, snapshot, security = metric_row(f"VERSION{index}", 50, index + 1, moment)
+        snapshot.rank, snapshot.confidence, snapshot.conflict = 1, .8, 0
+        if score_version is None:
+            snapshot.components.pop("scoring_rule_version")
+        else:
+            snapshot.components["scoring_rule_version"] = score_version
+        outcome.baseline_at, outcome.observed_at = moment, moment + timedelta(days=5)
+        outcome.entry_price, outcome.exit_price = 100, 101 + index
+        outcome.benchmark_entry = outcome.benchmark_exit = 100
+        outcome.return_pct, outcome.benchmark_return_pct = index + 1, 0
+        outcome.predicted_direction = outcome.actual_direction = "bullish"
+        outcome.correct, outcome.evaluation_version = True, EVALUATION_VERSION
+        session.add_all([security, snapshot, outcome])
+        originals.append(snapshot)
+    session.commit()
+    report = build_metrics(session)
+    assert report["sample_size"] == 1 and report["average_excess_return_pct"] == 2
+    assert report["scoring_version"] == SCORING_VERSION
+    assert report["by_scoring_version"][LEGACY_SCORING_VERSION]["sample_size"] == 1
+    assert report["by_scoring_version"]["mixed:old+new"]["sample_size"] == 1
+    assert "scoring_rule_version" not in originals[0].components

@@ -76,7 +76,7 @@ def build_analysis_context(session: Session, security_id: int) -> dict[str, Any]
     ))
     context = {
         "as_of": financial["as_of"],
-        "selection_version": "material-context-v2",
+        "selection_version": "material-context-v3",
         "financial": {
             "metrics": selected[:20],
             "surprises": surprises[:8],
@@ -89,9 +89,15 @@ def build_analysis_context(session: Session, security_id: int) -> dict[str, Any]
         "x_review_records": [
             {key: claim.get(key) for key in (
                 "claim_text", "claim_kind", "author", "post_url", "published_at",
-                "status", "note", "source_truncated", "verification_needs", "evidence",
+                "status", "note", "source_version", "source_truncated",
+                "verification_needs", "evidence",
             )}
-            for claim in claims if claim["status"] != "expired"
+            # Inferred event/theme links depend on the analysis being invalidated.
+            # Only independent entities and a human review's fixed scope are inputs.
+            for claim in claims if claim["status"] != "expired" and any(
+                link["security_id"] == security_id and link["match_basis"] in {"entity", "reviewed"}
+                for link in claim["securities"]
+            )
         ][:8],
     }
     context["material_hash"] = material_research_hash(context)

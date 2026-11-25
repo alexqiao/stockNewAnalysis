@@ -12,6 +12,7 @@ from . import test_decisions_api as api_fixtures
 
 decisions_client = api_fixtures.decisions_client
 pending_post = busy_fixtures.pending_post
+recent_pending_post = busy_fixtures.recent_pending_post
 
 
 @pytest.fixture
@@ -152,14 +153,14 @@ def test_home_pageshow_restores_only_one_poller_and_ignores_stopped_responses(
 
 @pytest.mark.parametrize("mode", ["pending", "committed_pending"])
 def test_event_reanalysis_timeout_does_not_claim_failure_or_resubmit(
-    recovery_page: tuple[Any, dict[str, Any]], pending_post: tuple[int, int],
+    recovery_page: tuple[Any, dict[str, Any]], recent_pending_post: tuple[int, int],
     decisions_client: TestClient, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
     from playwright.sync_api import expect
 
     page, state = recovery_page
     state["analysis_mode"] = mode
-    _post_id, event_id = pending_post
+    _post_id, event_id = recent_pending_post
     submitted: list[int] = []
     monkeypatch.setattr(decisions_client.app.state.coordinator, "submit_analysis", submitted.append)
     page.goto(f"http://recovery.test/events/{event_id}")

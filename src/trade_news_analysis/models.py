@@ -336,6 +336,8 @@ class PEAnalysisProfile(Base):
     source_shares_outstanding: Mapped[float | None] = mapped_column(Float)
     source_revenue: Mapped[float | None] = mapped_column(Float)
     source_net_income: Mapped[float | None] = mapped_column(Float)
+    source_basis: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    override_basis: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
     fiscal_year_override: Mapped[int | None] = mapped_column(Integer)
     price_override: Mapped[float | None] = mapped_column(Float)
     manual_price_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

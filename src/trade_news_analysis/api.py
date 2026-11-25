@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
-from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy import Engine, case, delete, func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from .config import OPPORTUNITY_ASSET_SYMBOLS, Settings
@@ -40,13 +40,17 @@ from .schemas import (
     XPostDecision,
 )
 from .services import opportunities as opportunity_service
+from .services.analysis_window import NewsWindow, batch_news_window
 from .services.calendar_context import add_calendar_tasks
+from .services.company_research import read_company_research_batch
 from .services.coordinator import PipelineBusyError, PipelineCoordinator
 from .services.decision_policy import build_decision_layers, extend_action_plan
 from .services.event_reaction import event_price_reaction
 from .services.evidence import assess_event
 from .services.holdings import HOLDINGS_LOCK, effective_facts, read_holdings
 from .services.judgment import build_watchlist_judgment
+from .services.llm_budget import LLMBudget, LLMBudgetError, dollars_to_micros
+from .services.market_research import get_market_research
 from .services.metrics import build_metrics
 from .services.pe_analysis import (
     analysis_response,
@@ -187,7 +191,10 @@ def _resolve_watchlist_security(session: Session, item: WatchlistInput) -> Secur
 
 
 def _impact_dict(impact: EventSecurityImpact) -> dict[str, Any]:
+    from .services.scoring import impact_scoring
+
     return {
+        **impact_scoring(impact),
         "id": impact.id,
         "event_id": impact.event_id,
         "security": _security_brief(impact.security),
@@ -227,7 +234,76 @@ def _event_query() -> Any:
     )
 
 
-def _event_dict(event: Event) -> dict[str, Any]:
+def _display_analysis_reason(reason: str | None) -> str:
+    """Keep historical stale reasons factual instead of showing old UI actions."""
+    if not reason:
+        return "事件依据已变化"
+    for suffix in (
+        "，请重新分析", "，请点击‘重新分析’", "，请点击“重新分析”",
+        "，请重新核对证据", "，请重新核验", "，请重新核对",
+        "，请重新核对来源",
+    ):
+        if reason.endswith(suffix):
+            return reason.removesuffix(suffix)
+    if reason in {"待人工重评", "等待重新分析"}:
+        return "事件依据已变化"
+    return reason
+
+
+def _analysis_refresh_status(
+    event: Event, settings: Settings, *, window: NewsWindow,
+    activity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {**window, "automatic": False, "activity": None}
+    if event.status == "excluded":
+        return {**result, "eligible": False, "label": "已退出当前判断（无有效证据）"}
+    if not window["eligible"]:
+        labels = {
+            "outside_recent_window": "超过7天，不自动重评",
+            "missing_news_time": "报道发布时间未知，暂不重评",
+            "future_news_time": "报道发布时间在未来，暂不重评",
+            "no_eligible_source": "无可用于分析的报道，暂不重评",
+        }
+        return {**result, "label": labels[window["reason"]]}
+    if activity and activity.get("status") in {"queued", "running"}:
+        return {
+            **result, "activity": activity,
+            "automatic": activity.get("kind") != "manual",
+            "label": "已排队，等待后台重评" if activity["status"] == "queued" else "后台重评中",
+        }
+    if event.error and event.error.startswith("预算暂停："):
+        return {**result, "label": "预算暂停，保留已有结果", "budget_reason": event.error}
+    if event.status == "unavailable":
+        label = "待重评，尚未排队" if settings.llm_configured else "模型未配置，尚未排队"
+        return {**result, "label": label}
+    if event.status in {"partial", "error"}:
+        return {**result, "label": "重评失败，尚未排队"}
+    if event.analysis_stale or event.status == "stale":
+        return {**result, "label": "待重评，尚未排队"}
+    labels = {
+        "pending": "待分析，尚未排队",
+        "analyzing": "上次分析未结束，当前未排队",
+        "complete": "已完成",
+    }
+    return {**result, "label": labels.get(event.status, event.status)}
+
+
+def _analysis_refresh_states(
+    session: Session, request: Request, events: list[Event],
+) -> dict[int, dict[str, Any]]:
+    identifiers = [event.id for event in events]
+    windows = batch_news_window(session, identifiers)
+    activity = _coordinator(request).analysis_activity(identifiers)
+    return {
+        event.id: _analysis_refresh_status(
+            event, request.app.state.settings,
+            window=windows[event.id], activity=activity.get(event.id),
+        )
+        for event in events
+    }
+
+
+def _event_dict(event: Event, refresh_status: dict[str, Any]) -> dict[str, Any]:
     impacts = [item for item in event.impacts if item.is_current]
     evidence = assess_event(event)
     return {
@@ -239,6 +315,8 @@ def _event_dict(event: Event) -> dict[str, Any]:
         "analysis_next_retry_at": event.analysis_next_retry_at,
         "analysis_stale": event.analysis_stale,
         "analysis_stale_reason": event.analysis_stale_reason,
+        "analysis_refresh_reason": _display_analysis_reason(event.analysis_stale_reason),
+        "analysis_refresh": refresh_status,
         "evidence_version": event.evidence_version,
         "analyzed_evidence_version": event.analyzed_evidence_version,
         "evidence_counts": {
@@ -282,7 +360,7 @@ def _event_dict(event: Event) -> dict[str, Any]:
         ],
         "impacts": sorted(
             (_impact_dict(item) for item in impacts),
-            key=lambda item: item["opportunity_score"],
+            key=lambda item: item["execution_score"] if item["execution_score"] is not None else -1,
             reverse=True,
         ),
         "unresolved_candidates": event.unresolved_candidates,
@@ -334,7 +412,19 @@ def _x_account_dict(account: XAccount) -> dict[str, Any]:
     }
 
 
-def _x_post_dict(post: XPost) -> dict[str, Any]:
+def _x_post_dict(post: XPost, settings: Settings | None = None) -> dict[str, Any]:
+    labels = {"pending": "待筛选", "review": "待审核", "promoted": "已纳入",
+              "context": "仅参考", "ignore": "已忽略", "ignored": "已忽略"}
+    screening_note = ""
+    if post.screening_status in {"pending", "review"}:
+        if settings is not None and not settings.llm_enabled:
+            screening_note = "模型筛选已暂停；已采集的原文仍可查看，补抓正文不调用模型。"
+        elif settings is not None and not settings.llm_configured:
+            screening_note = "模型尚未配置；已采集的原文仍可查看。"
+        elif (post.screening or {}).get("error"):
+            screening_note = "上次模型筛选未成功；原文仍保留，可在运行状态查看原因。"
+        elif post.screening_status == "pending":
+            screening_note = "原帖已保存，尚未完成模型筛选。"
     return {
         "id": post.id,
         "account": _x_account_dict(post.account),
@@ -349,10 +439,15 @@ def _x_post_dict(post: XPost) -> dict[str, Any]:
         "media": post.media,
         "public_metrics": post.public_metrics,
         "is_truncated": bool((post.raw_data or {}).get("is_truncated")),
+        "content_access": (post.raw_data or {}).get("content_access"),
+        "content_fetch": (post.raw_data or {}).get("content_fetch") or {},
+        "content_missing": not post.text.strip() and not post.quoted_text.strip(),
         "collection_method": (post.raw_data or {}).get("collection_method", "browser"),
         "published_at": post.published_at,
         "fetched_at": post.fetched_at,
         "screening_status": post.screening_status,
+        "screening_status_label": labels.get(post.screening_status, "待核对"),
+        "screening_note": screening_note,
         "screening": post.screening,
         "promoted_article_id": post.promoted_article_id,
         "related_event_id": post.related_event_id,
@@ -412,9 +507,29 @@ def build_research_context(
         if event_is_available(item.event, now):
             current[item.security_id][item.event_id] = item
     inputs = load_research_inputs(session, securities, impacts, broker_holdings, now)
+    from .services.proof_verification import batch_event_proofs
+
+    proof_checks = batch_event_proofs(session, sorted({
+        event_id for items in current.values() for event_id in items
+    }))
+    from .services.earnings_bridge import batch_earnings_scenarios
+
+    earnings = batch_earnings_scenarios(
+        session, {security_id: set(items) for security_id, items in current.items()},
+        proofs=proof_checks,
+    )
     social = batch_social_context(
         session, sorted(ids), now=now, enabled=settings.x_browser_enabled,
         stale_after_hours=settings.x_fetch_interval_hours * 2,
+    )
+    pe_details = {
+        security.id: analysis_response(
+            security, inputs.pe_profiles.get(security.id), now=now,
+            market_data=inputs.market[security.id],
+        ) for security in securities
+    }
+    companies = read_company_research_batch(
+        session, securities, now=now, market_by_id=inputs.market, pe_by_id=pe_details,
     )
     result = {}
     for security in securities:
@@ -428,7 +543,7 @@ def build_research_context(
                 invalidated.append(h)
                 signal = None
             signals[str(h)] = signal
-        pe = analysis_response(security, inputs.pe_profiles.get(security.id), now=now)["summary"]
+        pe = pe_details[security.id]["summary"]
         titles = {event_id: item.event.title for event_id, item in current[security.id].items()}
         checks: dict[int, dict[str, Any]] = {
             event_id: {
@@ -439,6 +554,7 @@ def build_research_context(
                 "fact_time_verified": item.event.fact_time_verified,
                 "catalysts": item.catalysts, "risks": item.risks,
                 "falsifiers": item.falsifiers, "missing_proof": item.event.missing_proof,
+                "proof_verification": proof_checks.get(event_id),
                 "directions": {
                     str(h): value.get("direction", "neutral")
                     for h, value in (item.impacts or {}).items() if isinstance(value, dict)
@@ -476,6 +592,7 @@ def build_research_context(
                 holding_status=holdings.get(security.id, "unknown"), horizon=h, now=now,
                 market_name=security.market,
             )
+            judgment["strategy"]["earnings_scenarios"] = earnings.get(security.id, [])
             judgment["action"]["plan"] = read_action_plan(
                 session, security.id, h,
                 add_calendar_tasks(
@@ -493,6 +610,7 @@ def build_research_context(
             "holding_status": holdings.get(security.id, "unknown"),
             "holdings_source": risk_plans[str(horizon)]["inputs"]["holdings_source"],
             "pe_analysis": pe,
+            "company_research": companies[security.id],
             "signals": signals,
             "signal": selected,
             "judgments": judgments,
@@ -620,6 +738,8 @@ def _unique_impact_values(
 def _related_stock_rows(
     impacts: list[EventSecurityImpact], horizon: int, limit: int = 5
 ) -> list[dict[str, Any]]:
+    from .services.scoring import SCORING_VERSION, impact_scoring, summarize_components
+
     groups: dict[int, dict[str, Any]] = {}
     for impact in impacts:
         if (
@@ -630,58 +750,56 @@ def _related_stock_rows(
         horizon_impact = (impact.impacts or {}).get(str(horizon))
         if not isinstance(horizon_impact, dict):
             continue
+        scored = impact_scoring(impact)
         confidence = float(horizon_impact.get("confidence") or 0.0)
         direction = str(horizon_impact.get("direction") or "neutral")
-        contribution = (
-            DIRECTION_SIGN.get(direction, 0.0) * impact.opportunity_score * confidence
-        )
+        execution = scored["execution_score"] or 0.0
+        contribution = DIRECTION_SIGN.get(direction, 0.0) * execution * confidence
         group = groups.setdefault(
             impact.security_id,
-            {
-                "security": impact.security,
-                "signed_total": 0.0,
-                "absolute_total": 0.0,
-                "confidence_total": 0.0,
-                "impact_count": 0,
-                "event_ids": set(),
-                "best_thesis": "",
-                "best_thesis_weight": -1.0,
-            },
+            {"security": impact.security, "components": [], "event_ids": set(),
+             "best_thesis": "", "best_thesis_weight": -1.0, "blockers": []},
         )
-        group["signed_total"] += contribution
-        group["absolute_total"] += abs(contribution)
-        group["confidence_total"] += confidence
-        group["impact_count"] += 1
+        group["components"].append({
+            "event_id": impact.event_id, "direction": direction,
+            "opportunity_score": execution,
+            "research_opportunity_score": scored["research_score"] or 0.0,
+            "confidence": confidence, "decay": 1.0, "contribution": contribution,
+            "scoring_status": scored["scoring_status"],
+            "scoring_rule_version": scored["scoring_rule_version"],
+        })
+        group["blockers"].extend(scored["scoring_blockers"])
         group["event_ids"].add(impact.event_id)
-        thesis_weight = impact.opportunity_score * confidence
-        if impact.thesis and thesis_weight > group["best_thesis_weight"]:
+        thesis_weight = execution * confidence
+        if scored["scoring_status"] == "ready" and impact.thesis and (
+            thesis_weight > group["best_thesis_weight"]
+        ):
             group["best_thesis"] = impact.thesis
             group["best_thesis_weight"] = thesis_weight
 
     result = []
     for group in groups.values():
-        normalizer = group["confidence_total"]
-        if normalizer <= 0:
-            continue
-        score = group["signed_total"] / normalizer
-        conflict = (
-            1.0 - abs(group["signed_total"]) / group["absolute_total"]
-            if group["absolute_total"]
-            else 0.0
+        research_score, score, confidence, conflict, direction = summarize_components(
+            group["components"]
         )
-        mean_confidence = normalizer / group["impact_count"]
-        confidence = max(0.0, min(1.0, mean_confidence * (1 - conflict)))
-        direction = "bullish" if score > 5 else "bearish" if score < -5 else "neutral"
+        blockers = sorted(set(group["blockers"]))
+        versions = {item["scoring_rule_version"] for item in group["components"]}
+        version = (next(iter(versions)) if len(versions) == 1
+                   else "mixed:" + "+".join(sorted(versions)) if versions else SCORING_VERSION)
         result.append(
             {
                 "security": _security_brief(group["security"]),
                 "score": round(score, 2),
+                "research_score": round(research_score, 2),
+                "scoring_rule_version": version,
+                "scoring_status": "blocked" if blockers else "ready",
+                "scoring_blockers": blockers,
                 "direction": direction,
                 "confidence": round(confidence, 4),
                 "conflict": round(max(0.0, min(1.0, conflict)), 4),
                 "evidence_event_count": len(group["event_ids"]),
                 "thesis": group["best_thesis"],
-                "relevance": abs(score) * confidence,
+                "relevance": abs(score),
             }
         )
     result.sort(
@@ -737,8 +855,9 @@ def _opportunity_detail(
             impact for impact in impacts if impact.security_id in security_ids
         ]
         event_rows = []
+        refresh_states = _analysis_refresh_states(session, request, events[:10])
         for event in events[:10]:
-            row = _event_dict(event)
+            row = _event_dict(event, refresh_states[event.id])
             relevant_impacts = [
                 impact for impact in defining_impacts if impact.event_id == event.id
             ]
@@ -824,6 +943,11 @@ def get_security(security_id: int, request: Request, horizon: int = 5) -> dict[s
         )[security.id]
         impacts = [item for item in security.impacts if item.is_current]
         impacts.sort(key=lambda item: item.event.occurred_at or item.created_at, reverse=True)
+        stale_events = {
+            item.event_id: item.event for item in security.impacts
+            if item.event.analysis_stale and item.event.status != "excluded"
+        }
+        refresh_states = _analysis_refresh_states(session, request, list(stale_events.values()))
         return {
             **_security_brief(security),
             "aliases": security.aliases,
@@ -831,11 +955,18 @@ def get_security(security_id: int, request: Request, horizon: int = 5) -> dict[s
             "timezone": security.timezone,
             "calendar": security.calendar,
             "watchlisted": security.watchlist_entry is not None,
-            "reanalysis_events": list({
-                item.event_id: {"id": item.event_id, "title": item.event.title,
-                                "reason": item.event.analysis_stale_reason}
-                for item in security.impacts if item.event.analysis_stale
-            }.values()),
+            "reanalysis_events": [
+                {
+                    "id": event.id,
+                    "title": event.title,
+                    "reason": _display_analysis_reason(event.analysis_stale_reason),
+                    "status": event.status,
+                    "status_label": refresh_states[event.id]["label"],
+                    "automatic": refresh_states[event.id]["automatic"],
+                    "analysis_refresh": refresh_states[event.id],
+                }
+                for event in stale_events.values()
+            ],
             **context,
             "impacts": [
                 {**_impact_dict(item), "event_title": item.event.title}
@@ -851,7 +982,9 @@ def get_pe_analysis(security_id: int, request: Request) -> dict[str, Any]:
         profile = session.scalar(
             select(PEAnalysisProfile).where(PEAnalysisProfile.security_id == security_id)
         )
-        return analysis_response(security, profile)
+        return analysis_response(
+            security, profile, market_data=get_market_research(session, security_id),
+        )
 
 
 @api_router.put("/securities/{security_id}/pe-analysis")
@@ -863,7 +996,9 @@ def update_pe_analysis(
         profile = get_or_create_profile(session, security)
         apply_update(profile, payload)
         session.commit()
-        return analysis_response(security, profile)
+        return analysis_response(
+            security, profile, market_data=get_market_research(session, security_id),
+        )
 
 
 @api_router.post("/securities/{security_id}/pe-analysis/refresh")
@@ -891,7 +1026,9 @@ def refresh_pe_analysis(security_id: int, request: Request) -> dict[str, Any]:
         if snapshot.market_cap is not None:
             security.market_cap = snapshot.market_cap
         session.commit()
-        return analysis_response(security, profile)
+        return analysis_response(
+            security, profile, market_data=get_market_research(session, security_id),
+        )
 
 
 @api_router.get("/themes")
@@ -947,7 +1084,11 @@ def get_theme(theme_id: int, request: Request) -> dict[str, Any]:
             for impact in event.impacts
             if impact.is_current and impact.status == "complete"
         ]
-        impacts.sort(key=lambda item: item.opportunity_score, reverse=True)
+        candidates = sorted(
+            [_impact_dict(item) for item in impacts],
+            key=lambda item: item["execution_score"] if item["execution_score"] is not None else -1,
+            reverse=True,
+        )
         return {
             "id": theme.id,
             "slug": theme.slug,
@@ -961,17 +1102,32 @@ def get_theme(theme_id: int, request: Request) -> dict[str, Any]:
                     reverse=True,
                 )
             ],
-            "candidates": [_impact_dict(item) for item in impacts],
+            "candidates": candidates,
         }
 
 
 @api_router.get("/events/{event_id}")
 def get_event(event_id: int, request: Request) -> dict[str, Any]:
+    from .services.earnings_bridge import INPUT_LABELS, get_earnings_scenario
+    from .services.fact_verification import assess_event_timing
+    from .services.proof_verification import get_event_proof, get_event_proof_history
+
     with _session(request) as session:
         event = session.scalar(_event_query().where(Event.id == event_id))
         if event is None:
             raise HTTPException(status_code=404, detail="事件不存在")
-        result = _event_dict(event)
+        refresh_states = _analysis_refresh_states(session, request, [event])
+        result = _event_dict(event, refresh_states[event.id])
+        result["timing_verification"] = assess_event_timing(session, event_id)
+        result["proof_verification"] = get_event_proof(session, event_id)
+        result["proof_verification"]["history"] = get_event_proof_history(session, event_id)
+        result["earnings_input_labels"] = INPUT_LABELS
+        result["earnings_scenarios"] = [
+            {**get_earnings_scenario(session, event_id, security_id),
+             "current_association": any(item.security_id == security_id and item.is_current
+                                        for item in event.impacts)}
+            for security_id in sorted({item.security_id for item in event.impacts})
+        ]
         inputs_by_id = {item.id: item.research_inputs for item in event.impacts}
         for item in result["impacts"]:
             item["research_inputs"] = inputs_by_id[item["id"]]
@@ -997,6 +1153,12 @@ def reanalyze_event(event_id: int, request: Request) -> dict[str, Any]:
         event = session.get(Event, event_id)
         if event is None:
             raise HTTPException(status_code=404, detail="事件不存在")
+        refresh_status = _analysis_refresh_status(
+            event, request.app.state.settings,
+            window=batch_news_window(session, [event_id])[event_id],
+        )
+        if not refresh_status["eligible"]:
+            raise HTTPException(status_code=422, detail=refresh_status["label"])
     try:
         _coordinator(request).submit_analysis(event_id)
     except PipelineBusyError as exc:
@@ -1173,7 +1335,19 @@ def list_x_posts(
             query = query.where(XPost.screening_status == screening_status)
         if classification:
             query = query.where(XPost.screening["classification"].as_string() == classification)
-        return [_x_post_dict(item) for item in session.scalars(query.limit(limit))]
+        return [_x_post_dict(item, request.app.state.settings)
+                for item in session.scalars(query.limit(limit))]
+
+
+@api_router.post("/x/posts/{post_id}/refresh-content")
+def refresh_x_post_content(post_id: int, request: Request) -> dict[str, Any]:
+    try:
+        result = _coordinator(request).x_ingestion.refresh_post(post_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    posts = list_x_posts(request, account_id=None, screening_status=None,
+                         classification=None, limit=1, post_id=post_id)
+    return {**result, "post": posts[0] if posts else None}
 
 
 @api_router.post("/x/posts/{post_id}/decision")
@@ -1346,6 +1520,16 @@ def replace_watchlist(payload: WatchlistReplace, request: Request) -> list[dict[
 def health(request: Request) -> dict[str, Any]:
     semantic_clustering = _coordinator(request).ingestion.semantic_matcher.status()
     with _session(request) as session:
+        settings = request.app.state.settings
+        bind = session.get_bind()
+        try:
+            budget = LLMBudget(settings, engine=bind if isinstance(bind, Engine) else bind.engine)
+            budget_status = budget.snapshot()
+        except LLMBudgetError as exc:
+            budget_status = {
+                "limit_micro_usd": dollars_to_micros(settings.llm_daily_budget_usd),
+                "timezone": "Asia/Shanghai", "blocked": True, "block_reason": str(exc),
+            }
         sources = session.scalars(select(SourceHealth).order_by(SourceHealth.source)).all()
         runs = session.scalars(
             select(IngestionRun).order_by(IngestionRun.id.desc()).limit(10)
@@ -1380,6 +1564,8 @@ def health(request: Request) -> dict[str, Any]:
                 for market in sorted(VALID_MARKETS)
             },
             "llm_configured": request.app.state.settings.llm_configured,
+            "llm_enabled": settings.llm_enabled,
+            "llm_budget": budget_status,
             "tushare_configured": request.app.state.settings.tushare_configured,
             "semantic_clustering": semantic_clustering,
             "scheduler_enabled": request.app.state.settings.scheduler_enabled,
@@ -1407,14 +1593,14 @@ def dashboard(
     coverage = health(request)
     with _session(request) as session:
         macro_row = session.execute(
-            select(Event.id, Article.title, Article.summary, Article.published_at)
+            select(Event.id, Article.title, Article.summary, Article.fetched_at)
             .join(EventArticle, EventArticle.event_id == Event.id)
             .join(Article, Article.id == EventArticle.article_id)
             .where(
                 Article.source == "BLS Employment Situation",
-                Article.published_at >= datetime.now(UTC) - timedelta(days=7),
+                Article.fetched_at >= datetime.now(UTC) - timedelta(days=7),
             )
-            .order_by(Article.published_at.desc(), Article.id.desc())
+            .order_by(Article.fetched_at.desc(), Article.id.desc())
             .limit(1)
         ).first()
         macro_context = (
@@ -1422,7 +1608,7 @@ def dashboard(
                 "event_id": macro_row.id,
                 "title": macro_row.title,
                 "summary": macro_row.summary,
-                "published_at": macro_row.published_at,
+                "fetched_at": macro_row.fetched_at,
                 "direction_note": "已纳入宏观背景；缺少市场一致预期，暂不计入个股方向",
             }
             if macro_row is not None
@@ -1435,7 +1621,8 @@ def dashboard(
         events = session.scalars(
             _event_query().order_by(Event.occurred_at.desc(), Event.id.desc()).limit(12)
         ).unique().all()
-        recent_events = [_event_dict(item) for item in events]
+        refresh_states = _analysis_refresh_states(session, request, list(events))
+        recent_events = [_event_dict(item, refresh_states[item.id]) for item in events]
     return request.app.state.templates.TemplateResponse(
         request=request,
         name="index.html",
@@ -1583,6 +1770,8 @@ def x_posts_page(
             "selected_account_id": selected_account,
             "selected_status": screening_status,
             "collection": collection,
+            "llm_enabled": settings.llm_enabled,
+            "llm_configured": settings.llm_configured,
         },
     )
 
@@ -1599,5 +1788,6 @@ def x_accounts_page(request: Request) -> HTMLResponse:
 @web_router.get("/status", response_class=HTMLResponse)
 def status_page(request: Request) -> HTMLResponse:
     return request.app.state.templates.TemplateResponse(
-        request=request, name="status.html", context={"health": health(request)}
+        request=request, name="status.html",
+        context={"health": health(request), "recovery_enabled": True},
     )

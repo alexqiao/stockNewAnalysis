@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Self
 
@@ -28,15 +29,24 @@ class CandidateCompany(BaseModel):
     themes: list[str] = Field(min_length=1, max_length=3)
 
 
+class TrackingGate(BaseModel):
+    is_new_information: bool = False
+    new_fact: str = Field(default="", max_length=500)
+    financial_path: str = Field(default="", max_length=500)
+    verification_signal: str = Field(default="", max_length=500)
+    reason: str = Field(default="", max_length=300)
+
+
 class EventPayload(BaseModel):
     canonical_title: str = Field(min_length=1, max_length=500)
-    event_type: str = Field(min_length=1, max_length=80)
-    observed_demand: str = Field(min_length=1, max_length=2000)
+    event_type: str = Field(default="screening", min_length=1, max_length=80)
+    observed_demand: str = Field(default="", max_length=2000)
     demand_status: Literal["observed", "inferred", "narrative_only"] = "inferred"
-    themes: list[str] = Field(min_length=1, max_length=8)
-    candidates: list[CandidateCompany] = Field(max_length=30)
-    evidence: list[str] = Field(max_length=12)
+    themes: list[str] = Field(default_factory=list, max_length=8)
+    candidates: list[CandidateCompany] = Field(default_factory=list, max_length=30)
+    evidence: list[str] = Field(default_factory=list, max_length=12)
     missing_proof: list[str] = Field(default_factory=list, max_length=8)
+    tracking_gate: TrackingGate | None = None
 
     @model_validator(mode="after")
     def candidate_themes_must_belong_to_event(self) -> Self:
@@ -186,8 +196,28 @@ class PEAnalysisOverrides(BaseModel):
     net_income: float | None = None
 
 
+@dataclass(kw_only=True, slots=True)
+class PEValuationBasis:
+    reporting_currency: str | None = None
+    quote_currency: str | None = None
+    amount_unit: str | None = None
+    net_income_basis: str | None = None
+    financial_period_end: str | None = None
+    share_count_type: str | None = None
+    share_count_unit: str | None = None
+    share_count_as_of: str | None = None
+    quote_share_unit: str | None = None
+    adr_ratio: float | None = None  # Ordinary shares represented by one ADR.
+    fx_rate: float | None = None  # Quote currency per unit of reporting currency.
+    fx_date: str | None = None
+    fx_source: str | None = None
+
+
 class PEAnalysisUpdate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     overrides: PEAnalysisOverrides = Field(default_factory=PEAnalysisOverrides)
+    override_basis: PEValuationBasis | None = None
     assumptions: list[PEForecastAssumption] = Field(min_length=4, max_length=4)
 
     @field_validator("assumptions")

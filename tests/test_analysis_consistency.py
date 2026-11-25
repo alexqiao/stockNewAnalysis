@@ -103,9 +103,9 @@ def test_share_class_must_not_fall_back_to_other_ticker_or_shared_name(session: 
 def test_only_transient_failed_security_is_retried_with_bounded_backoff(
     session: Session, settings: Settings,
 ) -> None:
-    event = add_pending_event(session)
-    calls: list[str] = []
     clock = datetime(2026, 9, 29, 2, tzinfo=UTC)
+    event = add_pending_event(session, published_at=clock)
+    calls: list[str] = []
 
     def complete(_system: str, prompt: str) -> str:
         if "canonical_title" in prompt:
@@ -148,9 +148,9 @@ def test_only_transient_failed_security_is_retried_with_bounded_backoff(
 def test_failed_reanalysis_never_reuses_old_success_and_recovery_can_complete(
     session: Session, settings: Settings, transient: bool,
 ) -> None:
-    event = add_pending_event(session)
-    fail = False
     clock = datetime(2026, 9, 29, 2, tzinfo=UTC)
+    event = add_pending_event(session, published_at=clock)
+    fail = False
 
     def complete(_system: str, prompt: str) -> str:
         if "canonical_title" in prompt:
@@ -182,10 +182,10 @@ def test_failed_reanalysis_never_reuses_old_success_and_recovery_can_complete(
 def test_discovery_timeout_retries_discovery_and_manual_analysis_resets_budget(
     session: Session, settings: Settings,
 ) -> None:
-    event = add_pending_event(session)
+    clock = datetime(2026, 9, 29, 2, tzinfo=UTC)
+    event = add_pending_event(session, published_at=clock)
     fail = True
     calls = 0
-    clock = datetime(2026, 9, 29, 2, tzinfo=UTC)
 
     def complete(_system: str, _prompt: str) -> str:
         nonlocal calls

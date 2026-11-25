@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pandas as pd
@@ -242,15 +242,17 @@ def test_calibration_separates_readiness_versions_and_repeated_event_samples(
     assert report["completed_count"] == 4
     assert report["pending_count"] == 1
     observations = next(group for group in report["groups"] if not group["execution_ready"])
-    assert observations["independent_sample_count"] == 2
-    assert observations["duplicates_excluded"] == 1
-    assert observations["direction_accuracy"] == 1
-    assert observations["industry_excess_sample_count"] == 2
-    assert observations["industry_excess_return_percentiles"]["0.5"] == pytest.approx(1)
+    assert observations["independent_sample_count"] == 1
+    assert observations["duplicates_excluded"] == 2
+    assert observations["distinct_entry_date_count"] == 1
+    assert observations["direction_accuracy"] is None
+    assert observations["industry_excess_sample_count"] == 1
+    assert observations["industry_excess_return_percentiles"] is None
     execution = next(group for group in report["groups"] if group["execution_ready"])
     assert execution["status"] == "insufficient_samples"
     assert execution["direction_accuracy"] is None
     assert execution["calibrated_probability"] is None
+    assert execution["independent_sample_count"] == 0 and execution["duplicates_excluded"] == 1
 
 
 def test_action_calibration_keeps_evidence_rules_separate(
@@ -272,7 +274,9 @@ def test_action_calibration_keeps_evidence_rules_separate(
     assert {row["evidence_rule_version"] for row in groups} == {
         "legacy-v1", "original-sources-v2",
     }
-    assert all(row["independent_sample_count"] == 1 for row in groups)
+    assert {row["evidence_rule_version"]: row["independent_sample_count"] for row in groups} == {
+        "legacy-v1": 1, "original-sources-v2": 0,
+    }
 
 
 @pytest.mark.parametrize("risk", [
@@ -338,6 +342,48 @@ def test_execution_review_overrides_old_hold_and_controls_deduplication(session:
     assert saved is not None
     assert saved.action_code == "review"
     assert saved.inputs["judgment"] == judgment
+
+
+@pytest.mark.parametrize("change", ["supported", "non_critical"])
+def test_proof_only_change_creates_new_snapshot_then_deduplicates(
+    session: Session, change: str,
+) -> None:
+    judgment: dict[str, Any] = {"strategy": {
+        "policy_version": "proof-review-test", "candidate": {"code": "positive"},
+        "execution": {"action_code": "review", "ready": False},
+        "proof_verification": {"status": "pending", "conditions": [{
+            "event_id": 1, "condition_id": "contract", "text": "合同正式生效",
+            "status": "pending", "criticality": "critical", "note": "",
+        }]},
+    }}
+    identifier = apple(session).id
+    signal = {"evidence_event_ids": [1], "confidence": 0.8}
+    risk = {"inputs": {"portfolio": {"available_cash": None}}}
+    market = {"quote": {"price": 100}}
+    first = record_action_snapshot(
+        session, identifier, 5, judgment, signal=signal, risk_plan=risk,
+        market_research=market, now=RECORDED,
+    )
+    changed = deepcopy(judgment)
+    condition = changed["strategy"]["proof_verification"]["conditions"][0]
+    condition["status" if change == "supported" else "criticality"] = change
+    condition["note"] = "已核对官方原文并记录本条件适用范围"
+    second = record_action_snapshot(
+        session, identifier, 5, changed, signal=signal, risk_plan=risk,
+        market_research=market, now=RECORDED,
+    )
+    assert second["created"] is True and second["id"] != first["id"]
+    repeated = record_action_snapshot(
+        session, identifier, 5, changed, signal=signal, risk_plan=risk,
+        market_research=market, now=RECORDED + timedelta(minutes=10),
+    )
+    assert repeated["created"] is False and repeated["id"] == second["id"]
+    original = session.get(ActionDecisionSnapshot, first["id"])
+    current = session.get(ActionDecisionSnapshot, second["id"])
+    assert original is not None and current is not None
+    assert original.inputs["judgment"] == judgment
+    assert current.inputs["judgment"] == changed
+    assert not original.inputs["execution_ready"] and not current.inputs["execution_ready"]
 
 
 @pytest.mark.parametrize("strategy", [{}, {"execution": {"ready": True}}])
@@ -424,8 +470,9 @@ def test_calibration_separates_legacy_recording_without_rewriting_historical_inp
         "legacy-v1", "execution-actions-v2",
     }
     for group in report["groups"]:
-        assert group["independent_sample_count"] == 2
-        assert group["duplicates_excluded"] == 0
+        current = group["recording_version"] == "execution-actions-v2"
+        assert group["independent_sample_count"] == (1 if current else 0)
+        assert group["duplicates_excluded"] == (1 if current else 2)
     for identifier, inputs in originals:
         historical = session.get(ActionDecisionSnapshot, identifier)
         assert historical is not None
@@ -433,3 +480,123 @@ def test_calibration_separates_legacy_recording_without_rewriting_historical_inp
         assert historical.action_code == "hold"
     assert record(session)["created"] is False
     assert "不代表减仓或退出动作的胜率" in report["note"]
+
+
+def calibration_observation(
+    session: Session, index: int, entry: date, *, security_id: int | None = None,
+    policy: str = "window-test", ready: bool = False, direction: str = "bullish",
+    action: str = "review", confidence: float = .7, known_costs: bool = True,
+    known_industry: bool = True, direction_correct: bool = True,
+) -> ActionEvaluationResult:
+    snapshot = ActionDecisionSnapshot(
+        security_id=security_id or apple(session).id, horizon=5,
+        as_of=datetime.combine(entry, datetime.min.time(), UTC) - timedelta(days=1)
+        + timedelta(seconds=index),
+        policy_version=policy, market="US", action_code=action, direction=direction,
+        confidence=confidence, dedupe_key=f"calibration-window-{index}",
+        inputs={"recording_version": "execution-actions-v2", "execution_ready": ready,
+                "evidence_episode_key": f"different-event-set-{index}",
+                "evidence_rule_version": "original-sources-v2",
+                "freshness_rule_version": "exchange-close-sessions-v1",
+                "scoring_rule_version": "evidence-core-max-v3"},
+    )
+    session.add(snapshot)
+    session.flush()
+    outcome = ActionEvaluationResult(snapshot_id=snapshot.id, payload={
+        "entry_date": entry.isoformat(), "exit_date": (entry + timedelta(days=6)).isoformat(),
+        "evaluation_version": "dated-history-v2", "direction_correct_gross": direction_correct,
+        "absolute_return_pct": 5, "directional_benefit_pct": 4.9 if known_costs else None,
+        "industry_excess_return_pct": 1 if known_industry else None, "max_drawdown_close_pct": -1,
+    })
+    session.add(outcome)
+    session.flush()
+    return outcome
+
+
+def test_thirty_episodes_sharing_three_return_windows_remain_insufficient(session: Session) -> None:
+    for index in range(30):
+        entry = date(2026, 9, 15) + timedelta(days=(index // 10) * 7)
+        calibration_observation(session, index, entry)
+    report = calibration_report(session)
+    group = report["groups"][0]
+    assert report["completed_count"] == group["record_count"] == 30
+    assert report["independent_window_count"] == group["independent_sample_count"] == 3
+    assert report["duplicates_excluded"] == group["duplicates_excluded"] == 27
+    assert group["distinct_entry_date_count"] == 3
+    assert report["minimum_samples"] == 30 and report["minimum_trade_dates"] == 10
+    assert group["status"] == "insufficient_samples" and group["direction_accuracy"] is None
+    assert group["mean_directional_benefit_pct"] is None
+    assert group["calibrated_probability"] is None
+    assert all(bucket["empirical_direction_accuracy"] is None for bucket in group["reliability"])
+
+
+def test_first_window_decision_is_selected_before_version_action_and_readiness_groups(
+    session: Session,
+) -> None:
+    entry = date(2026, 9, 15)
+    calibration_observation(session, 0, entry, policy="old-rule", direction_correct=False)
+    calibration_observation(session, 1, entry, policy="new-rule", ready=True,
+                            direction="bearish", action="reduce")
+    report = calibration_report(session, min_samples=2, min_trade_dates=2)
+    assert report["independent_window_count"] == 1
+    old = next(group for group in report["groups"] if group["policy_version"] == "old-rule")
+    new = next(group for group in report["groups"] if group["policy_version"] == "new-rule")
+    assert old["independent_sample_count"] == 1 and old["record_count"] == 1
+    assert new["independent_sample_count"] == 0 and new["duplicates_excluded"] == 1
+    assert new["record_count"] == 1 and new["direction_accuracy"] is None
+
+
+def test_multiple_securities_on_one_trading_date_do_not_satisfy_date_coverage(
+    session: Session,
+) -> None:
+    securities = list(session.scalars(select(Security).where(
+        Security.symbol.in_(["AAPL", "MSFT"]),
+    )))
+    assert len(securities) == 2
+    for index, security in enumerate(securities):
+        calibration_observation(session, index, date(2026, 9, 15), security_id=security.id)
+    group = calibration_report(session, min_samples=2, min_trade_dates=2)["groups"][0]
+    assert group["independent_sample_count"] == 2 and group["duplicates_excluded"] == 0
+    assert group["distinct_entry_date_count"] == 1 and group["status"] == "insufficient_samples"
+    assert group["direction_accuracy"] is None and group["mean_directional_benefit_pct"] is None
+    assert group["industry_excess_return_percentiles"] is None
+    assert all(bucket["empirical_direction_accuracy"] is None for bucket in group["reliability"])
+
+
+def test_each_metric_subset_needs_its_own_trading_date_coverage(session: Session) -> None:
+    for index in range(4):
+        calibration_observation(session, index, date(2026, 9, 15) + timedelta(days=index * 7),
+                                confidence=.7 if index < 2 else .9,
+                                known_costs=index < 2, known_industry=index < 2)
+    group = calibration_report(session, min_samples=2, min_trade_dates=3)["groups"][0]
+    assert group["independent_sample_count"] == group["distinct_entry_date_count"] == 4
+    assert group["status"] == "descriptive_only" and group["direction_accuracy"] == 1
+    assert group["cost_known_sample_count"] == group["cost_known_trade_date_count"] == 2
+    assert group["mean_directional_benefit_pct"] is None
+    assert group["industry_trade_date_count"] == 2
+    assert group["industry_excess_return_percentiles"] is None
+    assert all(bucket["empirical_direction_accuracy"] is None for bucket in group["reliability"])
+    assert group["calibrated_probability"] is None
+
+
+@pytest.mark.parametrize("window", [
+    {}, {"entry_date": "2026-09-15"},
+    {"entry_date": "invalid", "exit_date": "2026-09-21"},
+    {"entry_date": "2026-09-21", "exit_date": "2026-09-15"},
+])
+def test_missing_or_invalid_legacy_window_never_falls_back_to_snapshot_time(
+    session: Session, window: dict[str, str],
+) -> None:
+    outcome = calibration_observation(session, 0, date(2026, 9, 15))
+    original = {key: value for key, value in outcome.payload.items()
+                if key not in {"entry_date", "exit_date"}}
+    original.update(window)
+    session.execute(update(ActionEvaluationResult).where(ActionEvaluationResult.id == outcome.id)
+                    .values(payload=original))
+    session.expire(outcome)
+    report = calibration_report(session, min_samples=2, min_trade_dates=2)
+    group = report["groups"][0]
+    assert report["completed_count"] == 1 and report["independent_window_count"] == 0
+    assert group["record_count"] == group["missing_window_count"] == 1
+    assert group["duplicates_excluded"] == group["independent_sample_count"] == 0
+    assert group["direction_accuracy"] is None and outcome.payload == original

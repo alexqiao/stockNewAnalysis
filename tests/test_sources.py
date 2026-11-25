@@ -6,15 +6,25 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from pydantic import SecretStr, ValidationError
+from sqlalchemy import select
 
 from trade_news_analysis.config import Settings
-from trade_news_analysis.models import Security
+from trade_news_analysis.db import SessionFactory
+from trade_news_analysis.models import Article, Event, IngestionRun, Security
+from trade_news_analysis.services.analysis import pending_analysis_predicate
+from trade_news_analysis.services.analysis_window import (
+    batch_news_window,
+    event_news_window,
+    recent_news_predicate,
+)
+from trade_news_analysis.services.ingestion import IngestionService
 from trade_news_analysis.services.sources import (
     BlsEmploymentSituationSource,
     FinnhubCompanyNewsSource,
     GdeltNewsSource,
     SecEdgarFilingsSource,
     SecTickerDirectory,
+    TushareNewsSource,
     build_default_sources,
 )
 
@@ -165,6 +175,19 @@ def test_gdelt_base_url_rejects_non_official_hosts() -> None:
         )
 
 
+def test_tushare_news_preserves_record_id_and_local_timestamp(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = TushareNewsSource(settings.model_copy(update={"tushare_token": SecretStr("test")}))
+    row = {"id": 17, "datetime": "2026-08-20 13:45:16.123", "title": "标题", "content": "正文"}
+    monkeypatch.setattr(source.client, "query", lambda *args: [row.copy()])
+    first = source.fetch().articles
+    assert first[0].published_at == datetime(2026, 8, 20, 5, 45, 16, 123000, tzinfo=UTC)
+    assert len({item.fingerprint for item in first}) == len(first)
+    row.update(title="修订标题", content="修订正文")
+    assert source.fetch().articles[0].fingerprint == first[0].fingerprint
+
+
 def test_bls_employment_source_builds_observed_macro_release(settings: Settings) -> None:
     def fake_fetcher(url: str, _timeout: float, _headers: dict[str, str]) -> Any:
         series_id = url.split("/data/", 1)[1].split("?", 1)[0]
@@ -207,6 +230,7 @@ def test_bls_employment_source_builds_observed_macro_release(settings: Settings)
     assert len(result.articles) == 1
     article = result.articles[0]
     assert article.source == "BLS Employment Situation"
+    assert article.published_at is None and article.fetched_at == released_at
     assert article.title == "美国 2026 年 8 月非农就业增加 16.2 万，失业率 4.1%"
     assert article.raw_data["payroll_change_thousands"] == 162
     assert "15907.5 万" in article.summary
@@ -217,6 +241,64 @@ def test_bls_employment_source_builds_observed_macro_release(settings: Settings)
         now=lambda: datetime(2026, 9, 6, 2, tzinfo=UTC),
     ).fetch()
     assert article.fingerprint == next_run.articles[0].fingerprint
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_bls_ingestion_only_invalidates_on_observation_revisions(
+    session_factory: SessionFactory, settings: Settings, legacy: bool,
+) -> None:
+    at = datetime(2026, 9, 5, 2, tzinfo=UTC)
+    latest = {"year": "2026", "period": "M08", "latest": "true", "value": "159075"}
+
+    def fetcher(url: str, _timeout: float, _headers: dict[str, str]) -> Any:
+        rows = ([latest, {"year": "2026", "period": "M07", "value": "158913"}]
+                if "CES0000000001" in url else [{**latest, "value": "4.1"}])
+        return {"status": "REQUEST_SUCCEEDED", "Results": {"series": [{"data": rows}]}}
+
+    source = BlsEmploymentSituationSource(settings, fetcher=fetcher, now=lambda: at)
+    service = IngestionService(session_factory, settings, source_factory=lambda *_: [source],
+                               master_factory=lambda _: None)
+    service.execute_run(service.create_run("first"))
+    with session_factory() as session:
+        event = session.scalars(select(Event)).one()
+        event.status, event.analyzed_evidence_version = "complete", event.evidence_version
+        article = session.scalars(select(Article)).one()
+        if legacy:
+            article.published_at = at
+            article.fingerprint = "legacy-value-specific-key"
+        before = article.raw_data
+        session.commit()
+
+    at = at.replace(day=6)
+    run_id = service.create_run("repeat")
+    service.execute_run(run_id)
+    with session_factory() as session:
+        run = session.get(IngestionRun, run_id)
+        assert run is not None and run.status == "complete"
+        assert run.articles_seen == 1 and run.articles_new == run.analyses_created == 0
+        event = session.scalars(select(Event)).one()
+        assert event.status == "complete" and not event.analysis_stale
+        assert event.evidence_version == event.analyzed_evidence_version == 0
+        assert session.scalars(select(Article)).one().raw_data == before
+        assert event_news_window(event, at)["reason"] == "missing_news_time"
+        assert batch_news_window(session, [event.id], at)[event.id] == event_news_window(event, at)
+        assert session.scalar(select(Event.id).where(recent_news_predicate(at))) is None
+
+    latest["value"] = "159075.01"  # Both displayed headlines round to the same value.
+    service.execute_run(service.create_run("corrected"))
+    service.execute_run(service.create_run("unchanged correction"))
+    with session_factory() as session:
+        event = session.scalars(select(Event)).one()
+        assert event.status == "stale" and event.evidence_version == 1
+        article = session.scalars(select(Article)).one()
+        assert article.raw_data["payroll_level_thousands"] == 159075.01
+        assert article.published_at is None and article.fetched_at.replace(tzinfo=UTC) == at
+        assert session.scalar(select(Event.id).where(pending_analysis_predicate(True, at))) is None
+
+    latest["vintage"] = "final"
+    service.execute_run(service.create_run("new vintage"))
+    with session_factory() as session:
+        assert session.scalars(select(Event.evidence_version)).one() == 2
 
 
 def test_default_source_factory_adds_optional_providers(settings: Settings) -> None:

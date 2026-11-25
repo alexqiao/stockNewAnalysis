@@ -16,10 +16,25 @@ from sqlalchemy.orm import Session
 from ..config import Settings
 from ..models import Security
 from ..risk_models import ActionDecisionSnapshot, ActionEvaluationResult, ActionValidationState
+from .action_counterfactual import (
+    counterfactual_report,
+    evaluate_counterfactual,
+    record_counterfactual,
+)
+from .action_samples import (
+    DEFAULT_MIN_TRADE_DATES,
+    SAMPLE_UNIT_VERSION,
+    first_window_samples,
+)
 from .history_repository import HistoryRepository
 from .market_research import adjusted_window_valid, calendar_for_market, closed_bars, number, utc
 from .providers import MarketDataProvider, build_market_data_provider
-from .scoring import LEGACY_FRESHNESS_RULE_VERSION, evidence_rule_version, freshness_rule_version
+from .scoring import (
+    LEGACY_FRESHNESS_RULE_VERSION,
+    evidence_rule_version,
+    freshness_rule_version,
+    scoring_rule_version,
+)
 from .validation_history import read_validation_history
 
 RECORDING_VERSION = "execution-actions-v2"
@@ -95,6 +110,9 @@ def record_action_snapshot(
     evidence_ids = sorted((signal or {}).get("evidence_event_ids") or [])
     evidence_version = evidence_rule_version((signal or {}).get("components"))
     freshness_version = freshness_rule_version((signal or {}).get("components"))
+    scoring_version = scoring_rule_version((signal or {}).get("components"))
+    recorded_at = utc(now or datetime.now(UTC))
+    counterfactual = record_counterfactual(security, action_code, ready, risk, market, recorded_at)
     identity = {
         "security_id": security_id,
         "horizon": horizon,
@@ -102,8 +120,13 @@ def record_action_snapshot(
         "recording_version": RECORDING_VERSION,
         "evidence_rule_version": evidence_version,
         "freshness_rule_version": freshness_version,
+        "scoring_rule_version": scoring_version,
         "action_code": action_code,
         "candidate": candidate,
+        "research": strategy.get("research"),
+        "verification": strategy.get("verification"),
+        "proof_verification": strategy.get("proof_verification"),
+        "earnings_scenarios": strategy.get("earnings_scenarios"),
         "execution_ready": ready,
         "signal": signal,
         "quote": market.get("quote"),
@@ -113,6 +136,7 @@ def record_action_snapshot(
         "risk_costs": risk.get("costs"),
         "valuation": strategy.get("valuation"),
         "pricing": strategy.get("pricing"),
+        "action_counterfactual": counterfactual,
     }
     dedupe_key = _digest(identity)
     previous = session.scalar(
@@ -125,6 +149,8 @@ def record_action_snapshot(
             "recording_version": RECORDING_VERSION,
             "evidence_rule_version": evidence_version,
             "freshness_rule_version": freshness_version,
+            "scoring_rule_version": scoring_version,
+            "action_counterfactual": counterfactual,
             "judgment": judgment,
             "signal": signal,
             "market_research": market,
@@ -149,7 +175,7 @@ def record_action_snapshot(
     snapshot = ActionDecisionSnapshot(
         security_id=security_id,
         horizon=horizon,
-        as_of=utc(now or datetime.now(UTC)),
+        as_of=recorded_at,
         policy_version=policy,
         market=security.market,
         action_code=action_code,
@@ -285,6 +311,7 @@ def _evaluate_window(
             else None
         ),
         "costs": costs,
+        "action_counterfactual": evaluate_counterfactual(snapshot, window, metadata),
         "method": "下一个可交易日开盘至第 N 个实际交易日收盘，使用核实后的复权 OHLC",
         "interpretation": (
             "这是固定窗口对照观察，不是实际成交账本；正向观察扣双边费用与滑点，"
@@ -505,20 +532,29 @@ def _wilson(successes: int, n: int) -> list[float] | None:
     return [max(0.0, center - half), min(1.0, center + half)]
 
 
-def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any]:
+def calibration_report(
+    session: Session, min_samples: int = 30, *,
+    min_trade_dates: int = DEFAULT_MIN_TRADE_DATES,
+) -> dict[str, Any]:
     if min_samples < 2:
         raise ValueError("最少样本门槛不能小于 2")
+    if min_trade_dates < 2:
+        raise ValueError("最少交易日期门槛不能小于 2")
     grouped: dict[
-        tuple[str, int, str, bool, str, str, str, str, str, str],
+        tuple[str, int, str, bool, str, str, str, str, str, str, str],
         list[tuple[ActionDecisionSnapshot, ActionEvaluationResult]],
     ] = defaultdict(list)
-    for snapshot, outcome in session.execute(
+    counterfactual_records = list(session.execute(
         select(ActionDecisionSnapshot, ActionEvaluationResult)
-        .join(
+        .outerjoin(
             ActionEvaluationResult, ActionEvaluationResult.snapshot_id == ActionDecisionSnapshot.id
         )
         .order_by(ActionDecisionSnapshot.as_of, ActionDecisionSnapshot.id)
-    ):
+    ).tuples())
+    selection = first_window_samples(counterfactual_records)
+    for snapshot, outcome in counterfactual_records:
+        if outcome is None:
+            continue
         key = (
             snapshot.market,
             snapshot.horizon,
@@ -530,34 +566,34 @@ def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any
             snapshot.action_code,
             str(snapshot.inputs.get("evidence_rule_version") or "legacy-v1"),
             str(snapshot.inputs.get("freshness_rule_version") or LEGACY_FRESHNESS_RULE_VERSION),
+            str(snapshot.inputs.get("scoring_rule_version") or scoring_rule_version(
+                (snapshot.inputs.get("signal") or {}).get("components")
+            )),
         )
         grouped[key].append((snapshot, outcome))
     groups = []
     for key, records in grouped.items():
-        unique: dict[str, tuple[ActionDecisionSnapshot, ActionEvaluationResult]] = {}
-        for snapshot, outcome in records:
-            episode = snapshot.inputs.get("evidence_episode_key") or str(snapshot.id)
-            unique.setdefault(episode, (snapshot, outcome))
-        samples = list(unique.values())
+        samples = [(snapshot, outcome) for snapshot, outcome in records
+                   if snapshot.id in selection.selected_ids]
         directional = [
             (snapshot, outcome) for snapshot, outcome in samples if snapshot.direction != "neutral"
         ]
         n = len(directional)
+        trade_dates = selection.trade_dates(snapshot.id for snapshot, _ in directional)
         successes = sum(
             outcome.payload.get("direction_correct_gross") is True for _, outcome in directional
         )
-        benefits = [
-            value
-            for _, outcome in directional
-            if (value := number(outcome.payload.get("directional_benefit_pct"))) is not None
-        ]
+        cost_rows = [(snapshot, outcome) for snapshot, outcome in directional
+                     if number(outcome.payload.get("directional_benefit_pct")) is not None]
+        benefits = [float(outcome.payload["directional_benefit_pct"]) for _, outcome in cost_rows]
+        cost_dates = selection.trade_dates(snapshot.id for snapshot, _ in cost_rows)
         returns = [float(outcome.payload["absolute_return_pct"]) for _, outcome in directional]
         drawdowns = [float(outcome.payload["max_drawdown_close_pct"]) for _, outcome in directional]
-        industry_excess = [
-            value
-            for _, outcome in directional
-            if (value := number(outcome.payload.get("industry_excess_return_pct"))) is not None
-        ]
+        industry_rows = [(snapshot, outcome) for snapshot, outcome in directional
+                         if number(outcome.payload.get("industry_excess_return_pct")) is not None]
+        industry_excess = [float(outcome.payload["industry_excess_return_pct"])
+                           for _, outcome in industry_rows]
+        industry_dates = selection.trade_dates(snapshot.id for snapshot, _ in industry_rows)
         reliability = []
         for lower in (0.0, 0.2, 0.4, 0.6, 0.8):
             bucket = [
@@ -572,22 +608,25 @@ def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any
             hits = sum(
                 outcome.payload.get("direction_correct_gross") is True for _, outcome in bucket
             )
+            bucket_dates = selection.trade_dates(snapshot.id for snapshot, _ in bucket)
+            bucket_enough = len(bucket) >= min_samples and bucket_dates >= min_trade_dates
             reliability.append(
                 {
                     "confidence_range": [lower, min(1, lower + 0.2)],
                     "sample_count": len(bucket),
+                    "distinct_entry_date_count": bucket_dates,
                     "empirical_direction_accuracy": hits / len(bucket)
-                    if len(bucket) >= min_samples
+                    if bucket_enough
                     else None,
                     "interval_95": _wilson(hits, len(bucket))
-                    if len(bucket) >= min_samples
+                    if bucket_enough
                     else None,
                     "status": "descriptive_only"
-                    if len(bucket) >= min_samples
+                    if bucket_enough
                     else "insufficient_samples",
                 }
             )
-        enough = n >= min_samples
+        enough = n >= min_samples and trade_dates >= min_trade_dates
         groups.append(
             {
                 "market": key[0],
@@ -600,15 +639,21 @@ def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any
                 "action_code": key[7],
                 "evidence_rule_version": key[8],
                 "freshness_rule_version": key[9],
+                "scoring_rule_version": key[10],
                 "record_count": len(records),
                 "independent_sample_count": n,
-                "duplicates_excluded": len(records) - len(samples),
+                "distinct_entry_date_count": trade_dates,
+                "duplicates_excluded": sum(snapshot.id in selection.duplicate_ids
+                                           for snapshot, _ in records),
+                "missing_window_count": sum(snapshot.id in selection.missing_window_ids
+                                            for snapshot, _ in records),
                 "status": "descriptive_only" if enough else "insufficient_samples",
                 "direction_accuracy": successes / n if enough else None,
                 "direction_accuracy_interval_95": _wilson(successes, n) if enough else None,
                 "cost_known_sample_count": len(benefits),
+                "cost_known_trade_date_count": cost_dates,
                 "mean_directional_benefit_pct": sum(benefits) / len(benefits)
-                if len(benefits) >= min_samples
+                if len(benefits) >= min_samples and cost_dates >= min_trade_dates
                 else None,
                 "absolute_return_percentiles": {
                     str(q): float(pd.Series(returns).quantile(q)) for q in (0.1, 0.5, 0.9)
@@ -617,10 +662,11 @@ def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any
                 else None,
                 "worst_close_drawdown_pct": min(drawdowns) if enough else None,
                 "industry_excess_sample_count": len(industry_excess),
+                "industry_trade_date_count": industry_dates,
                 "industry_excess_return_percentiles": {
                     str(q): float(pd.Series(industry_excess).quantile(q)) for q in (0.1, 0.5, 0.9)
                 }
-                if len(industry_excess) >= min_samples
+                if len(industry_excess) >= min_samples and industry_dates >= min_trade_dates
                 else None,
                 "reliability": reliability,
                 "calibrated_probability": None,
@@ -672,11 +718,23 @@ def calibration_report(session: Session, min_samples: int = 30) -> dict[str, Any
         "pending_samples": samples,
         "pending_sample_limit": 50,
         "minimum_samples": min_samples,
+        "minimum_trade_dates": min_trade_dates,
+        "sample_unit_version": SAMPLE_UNIT_VERSION,
+        "independent_window_count": len(selection.selected_ids),
+        "duplicates_excluded": len(selection.duplicate_ids),
+        "missing_window_count": len(selection.missing_window_ids),
         "groups": groups,
         "calibration_status": "descriptive_only",
+        "action_counterfactual": counterfactual_report(
+            counterfactual_records, min_samples,
+            min_trade_dates=min_trade_dates, selection=selection,
+        ),
         "note": (
             "按市场、周期、规则版本、行动记录口径、事件方向和执行就绪状态分组；"
-            "同一事件组只取首次观察，旧记录与新版执行动作分开统计；"
+            "分组前，同一证券的实际入场和退出交易日期只取最早记录的可验证决策；"
+            "后来改变事件集合、动作、执行条件或版本不新增独立窗口，首次记录所在组保留样本。"
+            "旧记录与新版执行动作分开统计，缺失或无效实际窗口的记录不计独立样本；"
+            "充分性同时要求独立证券窗口数和不同入场日期数，重叠窗口仍可能相关。"
             "成本未知不按零处理。样本门槛只控制展示，不构成策略有效性证明；"
             "方向命中率衡量事件方向，不代表减仓或退出动作的胜率。"
             "置信度不是胜率，当前仅作前向描述与分组校准诊断，未调权重或交易阈值。"

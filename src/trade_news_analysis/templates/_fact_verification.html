@@ -1,0 +1,43 @@
+{% from "_proof_verification.html" import proof_panel %}
+{% macro timing_review(item) %}
+{% set proposal = item.proposal or {} %}
+<article class="social-context-post" data-fact-review="{{ item.event_id }}">
+  <h3><a href="/events/{{ item.event_id }}#event-timing">{{ item.title }}</a></h3>
+  <p><strong data-fact-status>{{ {'verified': '首次披露已核验', 'auto_ready': '可复用已核验原事实', 'review_required': '待确认原始事实', 'conflict': '来源存在冲突'}.get(item.status, '待核验') }}</strong></p>
+  {% if item.gaps %}<p class="muted">{{ item.gaps|join('；') }}</p>{% endif %}
+  {% if item.conflicts %}<p class="notice">{{ item.conflicts|join('；') }}</p>{% endif %}
+  <details{% if item.status != 'verified' %} open{% endif %}><summary>核对原文并保存事实</summary>
+    <form class="research-form" data-fact-timing data-endpoint="/api/v1/research/events/{{ item.event_id }}/timing" data-method="PUT">
+      <input type="hidden" name="expected_evidence_version" value="{{ item.evidence_version }}">
+      {% if item.candidates %}
+      <label>已有材料<select data-timing-candidate>
+        {% for candidate in item.candidates %}<option data-proposal="{{ candidate|tojson|forceescape }}"{% if candidate.source_kind == proposal.source_kind and candidate.source_id == proposal.source_id %} selected{% endif %}>{{ '已核验原事实' if candidate.can_auto_verify else ('官方材料' if candidate.official else '关联材料') }} · {{ candidate.document_id or candidate.source_url }}</option>{% endfor %}
+      </select></label>
+      {% endif %}
+      <p class="muted">预填的文档发布时间不一定是这项事实首次披露时间。请核对原文；旧事实转述不能重新开始短期窗口。</p>
+      <div class="pe-input-grid">
+        <label>事实首次披露（含时区）<input name="first_disclosed_at" value="{{ proposal.first_disclosed_at or '' }}" required placeholder="2026-10-20T16:30:00-04:00"></label>
+        <label>财务期间（不适用可留空）<input name="financial_period" value="{{ proposal.financial_period or '' }}" maxlength="80"></label>
+        <label>原始披露 URL<input name="source_url" type="url" value="{{ proposal.source_url or '' }}" required maxlength="2048"></label>
+        <label>文档编号（有则填写）<input name="document_id" value="{{ proposal.document_id or '' }}" maxlength="160"></label>
+      </div>
+      <label>对应事实的原文片段<textarea name="source_quote" rows="3" maxlength="4000" required>{{ proposal.source_quote or '' }}</textarea></label>
+      <label>确认依据<textarea name="note" rows="2" maxlength="3000" required placeholder="说明原文哪项事实首次在这个时间披露，并说明如何处理已有冲突。"></textarea></label>
+      <label><input type="checkbox" required data-original-fact-confirmed>我已核对这是当前事实的原始披露时间，而非转载时间</label>
+      <button class="secondary">确认事实并重评</button><p role="status" aria-live="polite"></p>
+    </form>
+  </details>
+  {% if item.proof_verification %}{{ proof_panel(item.proof_verification) }}{% endif %}
+</article>
+{% endmacro %}
+
+{% macro verification_panel(verification, security_id=none) %}
+<section class="analysis-panel" id="verification">
+  <h2>优先核验原始事实</h2>
+  <p>先处理当前自选股的事件。系统提取已有材料；同一原文、同一事实已有有效人工核验时可自动复用。</p>
+  <button type="button" class="secondary" data-verification-refresh{% if security_id %} data-security-id="{{ security_id }}"{% endif %}>检查可复用的核验依据</button>
+  <p data-verification-message role="status" aria-live="polite"></p>
+  <p class="muted">当前展示 {{ verification['items']|length }} 条，最多 {{ verification.limit }} 条。核验后保留历史分析，使用更新后的事实重新判断。</p>
+  {% for item in verification['items'] %}{{ timing_review(item) }}{% else %}<p class="muted">当前没有待展示的关联事件。可在事件页登记原始事实。</p>{% endfor %}
+</section>
+{% endmacro %}

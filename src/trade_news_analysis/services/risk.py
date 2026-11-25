@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -61,6 +61,22 @@ FIELD_LABELS = {
     "fee_bps": "单边交易费率（基点）",
     "slippage_bps": "单边滑点（基点）",
 }
+
+
+class OperationReadiness(TypedDict):
+    ready: bool
+    status: Literal["blocked", "ready", "stop_triggered"]
+    blockers: list[str]
+
+
+def _operation_readiness(
+    blockers: list[str], *, stop_triggered: bool = False,
+) -> OperationReadiness:
+    return {
+        "ready": not blockers,
+        "status": "blocked" if blockers else "stop_triggered" if stop_triggered else "ready",
+        "blockers": list(dict.fromkeys(blockers)),
+    }
 
 
 @dataclass
@@ -260,27 +276,7 @@ def _apply_defaults(
         else:
             sources["lot_size"]["note"] = "该市场交易单位因证券而异，需补充证券资料或手动填写"
     if values["stop_price"] is None:
-        market = (preloaded.market[security.id] if preloaded is not None
-                  else get_market_research(session, security.id, now=now))
-        quote = market.get("quote") or {}
-        current = utc(now or datetime.now(UTC))
-        candidates = []
-        price, timestamp = number(quote.get("price")), parse_time(quote.get("as_of"))
-        if (price is not None and price > 0 and timestamp is not None and timestamp <= current
-                and quote.get("valid") and quote.get("price_basis") == "raw"
-                and quote.get("currency") == security.currency):
-            candidates.append((timestamp, price, "最近完整日线"))
-        for position in holdings["positions"]:
-            price = number(position["market_price"])
-            timestamp = parse_time(holdings["captured_at"])
-            if (position["security_id"] == security.id and price is not None and price > 0
-                    and timestamp is not None and timestamp <= current
-                    and position["currency"] == security.currency):
-                candidates.append((timestamp, price, "IBKR 持仓报价"))
-        if candidates:
-            timestamp, price, label = max(candidates, key=lambda item: item[0])
-            fill("stop_price", float(f"{price * 0.9:.6g}"), "default",
-                 f"默认取{label} {price:g} 的 90%；随报价更新，手动修改后固定")
+        sources["stop_price"]["note"] = "尚未设置真实失效价；压力测试情景不能替代退出边界"
     if holdings["active"]:
         for key in HOLDING_FACT_FIELDS:
             sources[key] = {"kind": "broker", "note": "IBKR 同步，只读"}
@@ -350,6 +346,7 @@ def build_risk_plan(
     )
     portfolio, risk = inputs["portfolio"], inputs["security"]
     blockers = [*inputs["holdings_source"]["blockers"], *inputs.get("defaults_blockers", [])]
+    buy_only_blockers: list[str] = []
     if (risk.get("current_quantity") or 0) < 0:
         blockers.append("真实持仓为空头，当前多头数量模型不适用")
     if portfolio["total_value"] is not None and portfolio["total_value"] <= 0:
@@ -375,7 +372,8 @@ def build_risk_plan(
     )
     for field in PORTFOLIO_FIELDS:
         if portfolio[field] is None:
-            blockers.append(
+            operation_blockers = buy_only_blockers if field == "available_cash" else blockers
+            operation_blockers.append(
                 f"券商尚未提供完整的{FIELD_LABELS[field]}，请同步持仓补充数据"
                 if inputs["holdings_source"]["active"] else f"请填写{FIELD_LABELS[field]}"
             )
@@ -407,25 +405,31 @@ def build_risk_plan(
     if not liquidity.get("sizing_volume_ready") or not average_volume or average_volume <= 0:
         blockers.append("需具备单位明确且排除公司行动干扰的 20 日量能数据")
     holdings_note = inputs["holdings_source"].get("note")
+    quote_usable = bool(
+        market.get("status") == "ready" and price is not None and price > 0
+        and observation.get("valid") and observation.get("price_basis") == "raw"
+        and observation.get("currency") == security.currency
+        and observed_at is not None and observed_at <= current
+        and quote_age is not None and quote_age <= 1
+    )
     result: dict[str, Any] = {
         "status": "blocked",
         "security_id": security_id,
         "horizon": horizon,
         "inputs": inputs,
         "quote": observation,
+        "stress_test": _stress_test(inputs, security, observation, quote_usable=quote_usable),
         "position_review": _position_review(
-            inputs, security, observation,
-            quote_usable=bool(
-                market.get("status") == "ready" and price is not None and price > 0
-                and observation.get("valid") and observation.get("price_basis") == "raw"
-                and observation.get("currency") == security.currency
-                and observed_at is not None and observed_at <= current
-                and quote_age is not None and quote_age <= 1
-            ),
+            inputs, security, observation, quote_usable=quote_usable,
         ),
-        "blockers": list(dict.fromkeys(blockers)),
+        "blockers": list(dict.fromkeys([*blockers, *buy_only_blockers])),
+        "operation_readiness": {
+            "buy": _operation_readiness([*blockers, *buy_only_blockers]),
+            "reduce": _operation_readiness(blockers),
+        },
         "max_buy_quantity": None,
         "required_reduce_quantity": None,
+        "max_reduce_quantity_now": None,
         "target_quantity_cap": None,
         "costs": {
             "fee_bps": risk["fee_bps"],
@@ -446,7 +450,12 @@ def build_risk_plan(
     current_weight = float(risk["current_weight"])
     implied_weight = quantity * price / total
     if abs(implied_weight - current_weight) > max(0.005, current_weight * 0.1):
-        result["blockers"].append("实际股数与当前仓位比例相差较大，请按同一报价确认持仓")
+        blocker = "实际股数与当前仓位比例相差较大，请按同一报价确认持仓"
+        result["blockers"].append(blocker)
+        result["operation_readiness"] = {
+            "buy": _operation_readiness([*blockers, *buy_only_blockers, blocker]),
+            "reduce": _operation_readiness([*blockers, blocker]),
+        }
         return result
     costs = (float(risk["fee_bps"]) + float(risk["slippage_bps"])) / 10000
 
@@ -465,11 +474,17 @@ def build_risk_plan(
         sector_delta = float(risk["sector_limit_pct"]) - float(risk["sector_current_weight"])
         sector_cap = floor_lot(max(0, quantity + total * sector_delta / price))
         target = min(risk_cap, weight_cap, sector_cap)
-    cash_cap = floor_lot(float(portfolio["available_cash"]) / (price * (1 + costs)))
-    buy = min(floor_lot(max(0, target - quantity)), cash_cap, liquidity_cap)
+    buy = None
+    if not buy_only_blockers:
+        cash_cap = floor_lot(float(portfolio["available_cash"]) / (price * (1 + costs)))
+        buy = min(floor_lot(max(0, target - quantity)), cash_cap, liquidity_cap)
     reduction = min(quantity, math.ceil(max(0, quantity - target) / lot) * lot)
     result.update(
-        status="stop_triggered" if stop >= price else "ready",
+        status="blocked" if buy_only_blockers else "stop_triggered" if stop >= price else "ready",
+        operation_readiness={
+            "buy": _operation_readiness(buy_only_blockers, stop_triggered=stop >= price),
+            "reduce": _operation_readiness([], stop_triggered=stop >= price),
+        },
         target_quantity_cap=target,
         max_buy_quantity=buy,
         required_reduce_quantity=reduction,
@@ -481,6 +496,33 @@ def build_risk_plan(
         unrealized_pnl=(price - float(risk["average_cost"])) * quantity if quantity else 0,
         stop_triggered=stop >= price,
     )
+    return result
+
+
+def _stress_test(
+    inputs: dict[str, Any], security: Security, quote: dict[str, Any], *, quote_usable: bool,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "status": "unavailable", "price_decline_pct": 0.1,
+        "reference_price": None, "scenario_price": None, "estimated_loss": None,
+        "loss_pct_of_portfolio": None, "quote_as_of": quote.get("as_of"),
+        "currency": security.currency, "is_exit_trigger": False,
+        "note": "假设现价再跌 10%，不含费用和滑点，仅作持仓压力测试；"
+                "不代表失效价、退出触发或数量依据。",
+    }
+    price = number(quote.get("price"))
+    if not quote_usable or price is None or price <= 0:
+        return result
+    result.update(status="price_only", reference_price=price, scenario_price=price * 0.9)
+    values, portfolio = inputs["security"], inputs["portfolio"]
+    quantity = number(values.get("current_quantity"))
+    if (inputs["holdings_source"].get("blockers") or quantity is None or quantity < 0):
+        return result
+    loss = quantity * price * 0.1
+    result.update(status="position_loss", estimated_loss=loss)
+    total = number(portfolio.get("total_value"))
+    if total is not None and total > 0 and portfolio.get("currency") == security.currency:
+        result.update(status="ready", loss_pct_of_portfolio=loss / total)
     return result
 
 
@@ -545,7 +587,9 @@ def _position_review(
     elif sector is None:
         result["blockers"].append("行业敞口未知")
     stop, price = number(values.get("stop_price")), number(quote.get("price"))
-    if not quote_usable or price is None or stop is None or stop <= 0:
+    if stop is None:
+        result["blockers"].append("尚未设置真实失效价，不能判断价格退出条件或失效价情景损失")
+    elif not quote_usable or price is None or stop <= 0:
         result["blockers"].append("需有效同币种报价和失效价才能检查退出条件")
     elif quantity is not None and quantity > 0:
         result["observations"].append(

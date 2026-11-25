@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from trade_news_analysis.models import (
 )
 from trade_news_analysis.research_data_models import ResearchFinancialFact
 from trade_news_analysis.services.analysis import EventAnalyzer, build_event_prompt, extract_json
+from trade_news_analysis.services.llm_gateway import Quote
 
 VALID_EVENT_PAYLOAD = {
     "canonical_title": "企业开始采用苹果付费服务",
@@ -48,6 +50,13 @@ VALID_EVENT_PAYLOAD = {
     ],
     "evidence": ["摘要称企业客户已经开始付费"],
     "missing_proof": ["下一季度付费客户收入"],
+    "tracking_gate": {
+        "is_new_information": True,
+        "new_fact": "企业客户已经开始付费",
+        "financial_path": "付费客户增加可能提升服务收入",
+        "verification_signal": "下一季度付费客户收入是否增长",
+        "reason": "存在可验证的经营变化",
+    },
 }
 
 VALID_IMPACT_PAYLOAD = {
@@ -73,7 +82,7 @@ VALID_IMPACT_PAYLOAD = {
 }
 
 
-def add_pending_event(session: Session) -> Event:
+def add_pending_event(session: Session, *, published_at: datetime | None = None) -> Event:
     article = Article(
         fingerprint="f" * 64,
         canonical_url="https://example.com/a",
@@ -81,6 +90,7 @@ def add_pending_event(session: Session) -> Event:
         title="Apple launches paid service",
         summary="Customers started paying.",
         story_cluster_id="cluster",
+        published_at=published_at or datetime.now(UTC),
     )
     event = Event(event_key="cluster", status="pending", title=article.title)
     session.add_all([article, event])
@@ -112,16 +122,28 @@ def test_event_prompt_treats_official_macro_release_as_observed(
     assert "必须使用 observed" in prompt
 
 
-def test_analyzer_forwards_disabled_thinking_mode(settings: Settings) -> None:
+def test_analyzer_forwards_disabled_thinking_mode(settings: Settings, session: Session) -> None:
     configured = settings.model_copy(
         update={"llm_api_key": SecretStr("test-key"), "llm_thinking": "disabled"}
     )
-    response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="{}"))])
-    with patch("trade_news_analysis.services.analysis.OpenAI") as client_class:
-        client_class.return_value.chat.completions.create.return_value = response
+    response = SimpleNamespace(
+        id="gen-test", choices=[SimpleNamespace(message=SimpleNamespace(content="{}"))],
+        usage=SimpleNamespace(model_dump=lambda: {"cost": "0.001"},
+                              prompt_tokens=5, completion_tokens=2),
+    )
+    quote = Quote("wafer/us", Decimal("0.000000044"), Decimal("0.0000002"),
+                  1048576, 131072, 79587, True)
+    with (
+        patch("trade_news_analysis.services.llm_gateway.OpenAI") as client_class,
+        patch("trade_news_analysis.services.llm_gateway._load_quote", return_value=quote),
+    ):
+        client = client_class.return_value.__enter__.return_value
+        client.chat.completions.create.return_value = response
         assert EventAnalyzer(configured)._complete("system", "prompt") == "{}"
-    request = client_class.return_value.chat.completions.create.call_args.kwargs
-    assert request["extra_body"] == {"thinking": {"type": "disabled"}}
+    request = client.chat.completions.create.call_args.kwargs
+    assert request["extra_body"]["reasoning"] == {"enabled": False}
+    assert request["extra_body"]["provider"]["only"] == ["wafer/us"]
+    assert request["max_tokens"] == 4096
 
 
 def test_two_stage_analysis_resolves_only_known_security(
@@ -140,6 +162,11 @@ def test_two_stage_analysis_resolves_only_known_security(
     assert impact is not None
     assert impact.security.symbol == "AAPL"
     assert impact.opportunity_score > 0
+    scoring = impact.research_inputs["scoring"]
+    assert scoring["scoring_rule_version"] == "evidence-core-max-v3"
+    assert scoring["execution_score"] == impact.opportunity_score
+    assert scoring["research_score"] > scoring["execution_score"]
+    assert scoring["dimensions"]["evidence_quality"] == impact.evidence_quality
     assert [link.theme.name for link in impact.theme_links] == ["企业软件"]
     assert result.unresolved_candidates[0]["symbol"] == "FAKE"
 
@@ -219,6 +246,54 @@ def test_pending_analysis_records_failed_event_ids_and_clears_between_batches(
     assert analyzer.last_processed_event_ids == [event.id]
     assert analyzer.analyze_pending(session) == 0
     assert analyzer.last_processed_event_ids == []
+
+
+def test_stale_analysis_is_reprocessed_when_model_is_configured(
+    session: Session, settings: Settings,
+) -> None:
+    event = add_pending_event(session)
+    event.status = "stale"
+    event.analysis_stale = True
+    event.analysis_stale_reason = "X 主张依据已变化，请重新分析"
+    session.commit()
+
+    analyzer = EventAnalyzer(settings, completion=completion)
+    assert analyzer.analyze_pending(session) == 1
+    assert event.status == "complete"
+    assert event.analysis_stale is False
+    assert event.analysis_stale_reason is None
+
+
+def test_pending_analysis_prioritizes_recent_stale_events(
+    session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configured = settings.model_copy(update={"llm_api_key": SecretStr("test-key")})
+    events = []
+    for index in range(3):
+        event = Event(
+            event_key=f"fresh-{index}", title=f"Fresh {index}", status="pending",
+        )
+        session.add(event)
+        session.flush()
+        events.append(event)
+    stale = Event(
+        event_key="old-stale", title="Old stale", status="complete", analysis_stale=True,
+    )
+    session.add(stale)
+    session.flush()
+    article = Article(fingerprint="queue-recent", canonical_url="https://example.com/queue",
+                      source="Wire", title="Recent", story_cluster_id="queue-recent",
+                      published_at=datetime.now(UTC))
+    session.add(article)
+    session.flush()
+    session.add_all(EventArticle(event_id=event.id, article_id=article.id)
+                    for event in [*events, stale])
+    session.commit()
+
+    analyzer = EventAnalyzer(configured)
+    monkeypatch.setattr(analyzer, "analyze_event", lambda _session, event, **kwargs: event)
+    assert analyzer.analyze_pending(session, limit=3) == 3
+    assert analyzer.last_processed_event_ids == [stale.id, events[0].id, events[1].id]
 
 
 def test_narrative_only_event_stays_out_of_ranked_impacts(

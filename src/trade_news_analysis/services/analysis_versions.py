@@ -1,4 +1,4 @@
-"""Invalidate derived event analysis without scheduling additional model calls."""
+"""Invalidate derived event analysis and mark it for automatic re-evaluation."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from ..models import Article, Event, EventArticle, EventSecurityImpact, Security
+from ..models import Article, Event, EventArticle, EventSecurityImpact, Security, utc_now
 from .analysis_context import build_analysis_context, material_research_hash
 
 
@@ -38,6 +38,7 @@ def invalidate_event_analysis(
                 evidence_version=Event.evidence_version + 1,
                 analysis_stale=True, analysis_stale_reason=reason,
                 status=status, analysis_next_retry_at=None,
+                updated_at=utc_now(),
             ).returning(Event.id)))
     session.execute(update(EventSecurityImpact).where(
         EventSecurityImpact.event_id.in_(changed), EventSecurityImpact.is_current.is_(True),
@@ -77,4 +78,4 @@ def reconcile_research_inputs(
             )
         if previous != hashes[impact.security_id]:
             changed.add(impact.event_id)
-    return invalidate_event_analysis(session, changed, "财务事实或核验记录已变化，请重新分析")
+    return invalidate_event_analysis(session, changed, "财务事实或核验记录已变化")

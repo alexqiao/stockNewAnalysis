@@ -12,11 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
 from .api import _session
-from .decision_models import EventTimingRevision, MacroObservationVintage
+from .decision_models import MacroObservationVintage
 from .models import Article, Event, EventArticle, EventSecurityImpact, Security, Watchlist
 from .research_data_models import ResearchCalendarRevision
 from .services.coordinator import PipelineBusyError
-from .services.normalization import ensure_aware
 
 router = APIRouter()
 
@@ -80,6 +79,14 @@ class FactTimingInput(BaseModel):
     financial_period: str | None = Field(default=None, max_length=80)
     source_url: str = Field(max_length=2048)
     note: str = Field(min_length=1, max_length=3000)
+    source_quote: str = Field(default="", max_length=4000)
+    document_id: str = Field(default="", max_length=160)
+    expected_evidence_version: int | None = Field(default=None, ge=0)
+
+    @field_validator("source_quote", "document_id", mode="before")
+    @classmethod
+    def empty_text(cls, value: Any) -> str:
+        return str(value or "")
 
     @field_validator("first_disclosed_at")
     @classmethod
@@ -87,6 +94,22 @@ class FactTimingInput(BaseModel):
         if value.tzinfo is None or value > datetime.now(UTC) + timedelta(minutes=5):
             raise ValueError("首次披露时间必须带时区且不能在未来")
         return value
+
+
+class ProofReviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_evidence_version: int = Field(ge=0)
+    expected_revision: int = Field(ge=0)
+    status: Literal["pending", "supported", "refuted"]
+    criticality: Literal["critical", "non_critical"]
+    source_url: str = Field(default="", max_length=2048)
+    source_quote: str = Field(default="", max_length=4000)
+    note: str = Field(min_length=1, max_length=3000)
+
+    @field_validator("source_url", "source_quote", mode="before")
+    @classmethod
+    def empty_text(cls, value: Any) -> str:
+        return str(value or "")
 
 
 class DisclosureInput(BaseModel):
@@ -167,11 +190,129 @@ def _row_dict(row: Any) -> dict[str, Any]:
 
 
 def _http_error(exc: ValueError | LookupError) -> HTTPException:
+    from .services.fact_verification import FactTimingConflict
+    from .services.proof_verification import ProofReviewConflict
     from .services.research_workflow import RevisionConflict
 
     if isinstance(exc, RevisionConflict):
         return HTTPException(409, {"message": str(exc), "latest": exc.latest})
+    if isinstance(exc, FactTimingConflict | ProofReviewConflict):
+        return HTTPException(409, str(exc))
     return HTTPException(status_code=404 if isinstance(exc, LookupError) else 422, detail=str(exc))
+
+
+def _queue_verified_analysis(request: Request, event_ids: list[int]) -> dict[str, Any]:
+    """The stale flag is durable; a busy worker does not undo a confirmed fact."""
+    from .services.analysis_window import batch_news_window
+
+    if not event_ids:
+        return {"status": "unchanged", "message": "核验依据未变化，无需重复分析。"}
+    with _session(request) as session:
+        windows = batch_news_window(session, event_ids)
+    eligible_ids = [identifier for identifier in event_ids if windows[identifier]["eligible"]]
+    skipped = [{"event_id": identifier, "reason": windows[identifier]["reason"]}
+               for identifier in event_ids if not windows[identifier]["eligible"]]
+    context: dict[str, Any] = {"automatic": False, "queued_event_ids": [],
+                               "skipped_events": skipped}
+    if not eligible_ids:
+        return {**context, "status": "not_queued",
+                "message": "事实已保存；相关报道不符合最近 7 天的重评条件，尚未排队。"}
+    scope_note = f"另有 {len(skipped)} 条报道不符合最近 7 天的重评条件，未排队。" if skipped else ""
+    settings = request.app.state.settings
+    if not settings.llm_configured:
+        return {**context, "status": "model_unavailable",
+                "message": "事实已保存；模型未配置，尚未排队。配置后可重新分析。" + scope_note}
+    try:
+        if len(eligible_ids) == 1:
+            request.app.state.coordinator.submit_analysis(eligible_ids[0])
+        else:
+            request.app.state.coordinator.submit_verified_analyses(eligible_ids)
+    except PipelineBusyError:
+        return {
+            **context, "status": "pending",
+            "message": "事实已保存，后台繁忙；尚未排队，空闲后点击事件页的重新分析。" + scope_note,
+        }
+    return {**context, "status": "queued", "queued_event_ids": eligible_ids,
+            "message": "事实已保存，符合最近 7 天条件的事件已排队重评。" + scope_note}
+
+
+@router.get("/api/v1/research/verification")
+def get_fact_verification(
+    request: Request, security_id: int | None = None,
+    limit: int = Query(20, ge=1, le=100),
+) -> dict[str, Any]:
+    from .services.fact_verification import list_fact_verification_queue
+    from .services.proof_verification import batch_event_proofs
+
+    with _session(request) as session:
+        if security_id is not None and session.get(Security, security_id) is None:
+            raise HTTPException(404, "证券不存在")
+        items = list_fact_verification_queue(
+            session, security_ids=[security_id] if security_id is not None else None, limit=limit,
+        )
+        proofs = batch_event_proofs(session, [item["event_id"] for item in items])
+        for item in items:
+            item["proof_verification"] = proofs[item["event_id"]]
+        return {"items": items, "limit": limit}
+
+
+@router.get("/api/v1/research/events/{event_id}/proof")
+def get_proof_verification(event_id: int, request: Request) -> dict[str, Any]:
+    from .services.proof_verification import get_event_proof, get_event_proof_history
+
+    with _session(request) as session:
+        try:
+            return {**get_event_proof(session, event_id),
+                    "history": get_event_proof_history(session, event_id)}
+        except (ValueError, LookupError) as exc:
+            raise _http_error(exc) from exc
+
+
+@router.put("/api/v1/research/events/{event_id}/proof/{condition_id}")
+def update_proof_verification(
+    event_id: int, condition_id: str, payload: ProofReviewInput, request: Request,
+) -> dict[str, Any]:
+    from .services.proof_verification import save_proof_review
+    from .services.research_cycle import capture_research_state
+
+    with _session(request) as session:
+        try:
+            result = save_proof_review(
+                session, event_id, condition_id, **payload.model_dump(),
+            )
+        except (ValueError, LookupError) as exc:
+            raise _http_error(exc) from exc
+        security_ids = list(session.scalars(select(EventSecurityImpact.security_id).where(
+            EventSecurityImpact.event_id == event_id,
+        ).distinct()))
+        capture = capture_research_state(
+            session, request.app.state.settings, security_ids, reconcile_inputs=False,
+        )
+        session.commit()
+        return {**result, "snapshots": capture["snapshots"],
+                "message": "证据核验已保存，相关决策和行动快照已更新。"}
+
+
+@router.post("/api/v1/research/verification/refresh")
+def refresh_fact_verification(payload: ResearchRefreshInput, request: Request) -> dict[str, Any]:
+    from .services.fact_verification import auto_verify_event_timings
+    from .services.scoring import rebuild_signal_snapshots
+
+    with _session(request) as session:
+        if payload.security_ids is not None:
+            if not payload.security_ids or any(value <= 0 for value in payload.security_ids):
+                raise HTTPException(422, "security_ids 必须是非空正整数列表")
+            found = set(session.scalars(select(Security.id).where(
+                Security.id.in_(payload.security_ids),
+            )))
+            if found != set(payload.security_ids):
+                raise HTTPException(404, "证券不存在")
+        result: dict[str, Any] = dict(auto_verify_event_timings(session, payload.security_ids))
+        if result["invalidated_event_ids"]:
+            rebuild_signal_snapshots(session)
+        session.commit()
+    result["reanalysis"] = _queue_verified_analysis(request, result["invalidated_event_ids"])
+    return result
 
 
 @router.post("/api/v1/research/refresh", status_code=202)
@@ -297,38 +438,19 @@ def edit_risk(security_id: int, payload: RiskInput, request: Request) -> dict[st
 
 @router.put("/api/v1/research/events/{event_id}/timing")
 def edit_fact_time(event_id: int, payload: FactTimingInput, request: Request) -> dict[str, Any]:
+    from .services.fact_verification import confirm_event_timing
     from .services.scoring import rebuild_signal_snapshots
 
-    parsed = urlsplit(payload.source_url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-        raise HTTPException(422, "请填写可追溯的 HTTPS 原始披露链接")
     with _session(request) as session:
-        event = session.get(Event, event_id)
-        if event is None:
-            raise HTTPException(404, "事件不存在")
-        # A later report must not move a previously verified first disclosure forward.
-        if (
-            event.first_disclosed_at
-            and ensure_aware(event.first_disclosed_at) < payload.first_disclosed_at
-        ):
-            raise HTTPException(422, "不能用后续报道推迟首次披露时间；新增事实应单独记录事件")
-        changed = (
-            ensure_aware(event.first_disclosed_at) if event.first_disclosed_at else None,
-            event.fact_time_verified, event.financial_period, event.fact_source_url,
-        ) != (payload.first_disclosed_at, True, payload.financial_period, payload.source_url)
-        event.first_disclosed_at = payload.first_disclosed_at
-        event.fact_time_verified = True
-        event.financial_period = payload.financial_period
-        event.fact_source_url = payload.source_url
-        session.add(EventTimingRevision(event_id=event_id, payload=payload.model_dump(mode="json")))
-        session.flush()
-        if changed:
-            from .services.analysis_versions import invalidate_event_analysis
-
-            invalidate_event_analysis(session, [event_id], "首次披露依据已修订，请重新分析")
-        rebuild_signal_snapshots(session)
+        try:
+            result = confirm_event_timing(session, event_id, **payload.model_dump())
+        except (ValueError, LookupError) as exc:
+            raise _http_error(exc) from exc
+        if result["changed"]:
+            rebuild_signal_snapshots(session)
         session.commit()
-        return {"event_id": event_id, "fact_time_verified": True}
+    result["reanalysis"] = _queue_verified_analysis(request, result["invalidated_event_ids"])
+    return result
 
 
 @router.post("/api/v1/research/securities/{security_id}/disclosures")
@@ -366,7 +488,7 @@ def add_disclosure(security_id: int, payload: DisclosureInput, request: Request)
         if article is not None and article.original_source_url != result.source_url:
             article.original_source_url = result.source_url
             changed_events = invalidate_event_analysis(
-                session, linked_events, "已关联新的官方原始出处，请重新分析",
+                session, linked_events, "已关联新的官方原始出处",
             )
         changed_events += reconcile_research_inputs(session, [security_id])
         if changed_events:
@@ -551,8 +673,10 @@ def get_calibration(request: Request) -> dict[str, Any]:
 def research_detail(
     security_id: int, request: Request, summary: bool = False,
 ) -> dict[str, Any]:
+    from .services.company_research import read_company_research
     from .services.financial_research import get_financial_research
     from .services.market_research import get_market_research
+    from .services.pe_analysis import analysis_response
     from .services.research_data import get_research_data
     from .services.research_workflow import claim_page
     from .services.risk import build_risk_plan, get_risk_inputs
@@ -569,6 +693,11 @@ def research_detail(
         security = session.get(Security, security_id)
         if security is None:
             raise HTTPException(404, "证券不存在")
+        market = get_market_research(session, security_id)
+        company = read_company_research(
+            session, security, market=market,
+            pe=analysis_response(security, security.pe_analysis_profile, market_data=market),
+        )
         return {
             "security": {
                 "id": security.id,
@@ -589,7 +718,8 @@ def research_detail(
                   ))).distinct().order_by(Event.id.desc(), Article.id.desc()).limit(100))
             ],
             "data": get_research_data(session, security_id, summary=summary),
-            "market": get_market_research(session, security_id),
+            "market": market,
+            "company_research": company,
             "risk_inputs": get_risk_inputs(session, security_id),
             "risk": build_risk_plan(session, security_id),
             "refresh_schedule": refresh_schedule,
@@ -662,6 +792,7 @@ def research_page(
             "securities": securities,
             "selected": chosen,
             "research": detail,
+            "verification": get_fact_verification(request, chosen, limit=20),
             "calibration": get_calibration(request),
             "all_claims": page["items"], "claims_scope": claims_scope,
             "claim_status": claim_status or "", "claims_next_url": next_url,

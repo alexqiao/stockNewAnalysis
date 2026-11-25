@@ -219,3 +219,32 @@ def test_fundamental_provider_uses_latest_complete_year_and_fallbacks(
     assert snapshot.revenue == 1_200
     assert snapshot.net_income == 120
     assert snapshot.shares_outstanding == 60
+    assert snapshot.share_count_type == "weighted_average_diluted"
+    assert snapshot.share_count_as_of == snapshot.financial_period_end == "2024-12-31"
+    assert snapshot.net_income_basis is None and snapshot.reporting_currency is None
+
+
+def test_fundamental_provider_distinguishes_current_diluted_and_adr_units(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    class FakeStock:
+        info = {"financialCurrency": "CNY", "currency": "USD", "sharesOutstanding": 240,
+                "shortName": "Example ADR"}
+        price, market_cap = 12, 2880
+        income_statement = {"2025-12-31": {"Total Revenue": 2000,
+                            "Net Income Common Stockholders": 120, "Diluted Average Shares": 180}}
+
+    monkeypatch.setattr(providers, "Stock", lambda _: FakeStock())
+    provider = providers.InvestorMateFundamentalProvider()
+    snapshot = provider.fetch("US", "EXAMPLE", {"share_count_unit": "ordinary", "adr_ratio": 8})
+    assert (snapshot.shares_outstanding, snapshot.share_count_type) == (240, "current_outstanding")
+    assert snapshot.reporting_currency == "CNY" and snapshot.quote_currency == "USD"
+    assert snapshot.amount_unit == "units" and snapshot.net_income_basis == "common_stockholders"
+    assert snapshot.quote_share_unit == "adr" and snapshot.adr_ratio == 8
+    assert snapshot.share_count_unit == "ordinary"
+    del FakeStock.info["sharesOutstanding"]
+    historical = provider.fetch("US", "EXAMPLE")
+    assert (historical.shares_outstanding, historical.share_count_type) == (
+        180, "weighted_average_diluted",
+    )
+    assert historical.share_count_unit is None

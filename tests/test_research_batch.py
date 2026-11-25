@@ -123,7 +123,11 @@ def test_watchlist_uses_fixed_query_groups_for_one_twenty_and_one_hundred_securi
         assert sum("FROM holding_snapshots" in sql for sql in statements) == 1
         counts.append(len(statements))
     assert len(set(counts)) == 1, counts
-    assert counts[0] <= 25, counts
+    # Proof reads and one order-scenario read remain bounded across watchlist sizes.
+    assert sum("FROM event_earnings_revisions" in sql for sql in statements) == 1
+    assert sum("FROM company_profile_revisions" in sql for sql in statements) == 1
+    assert sum("FROM company_research_snapshots" in sql for sql in statements) == 1
+    assert counts[0] <= 30, counts
 
 
 def test_management_page_does_not_load_research_context(
@@ -136,7 +140,7 @@ def test_management_page_does_not_load_research_context(
     response = decisions_client.get("/watchlist")
     assert response.status_code == 200
     assert "AAPL" in response.text
-    assert "待填写估值假设" in response.text
+    assert "待补齐估值基础数据" in response.text
 
 
 def test_preloaded_inputs_match_individual_readers_across_horizons(

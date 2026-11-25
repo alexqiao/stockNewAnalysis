@@ -169,7 +169,8 @@ def test_sector_defaults_sum_same_snapshot_and_keep_manual_overrides(
     with session_factory() as session:
         result = get_risk_inputs(session, apple_id(session))
         assert result["security"]["sector_current_weight"] == pytest.approx(0.03)
-        assert result["security"]["stop_price"] == 90
+        assert result["security"]["stop_price"] is None
+        assert result["field_sources"]["stop_price"]["kind"] == "missing"
         assert not result["defaults_blockers"]
         assert result["field_sources"]["sector_current_weight"]["kind"] == "automatic"
         save_security_risk(session, apple_id(session), {"sector_current_weight": 0.3})
@@ -179,7 +180,7 @@ def test_sector_defaults_sum_same_snapshot_and_keep_manual_overrides(
     with session_factory() as session:
         result = get_risk_inputs(session, apple_id(session))
         assert result["security"]["sector_current_weight"] == 0.3
-        assert result["security"]["stop_price"] == 450
+        assert result["security"]["stop_price"] is None
         assert result["security"]["current_weight"] == 0.05
         assert result["field_sources"]["sector_current_weight"]["kind"] == "manual"
 

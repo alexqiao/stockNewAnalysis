@@ -9,9 +9,13 @@ from sqlalchemy import Engine, create_engine, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from . import (  # noqa: F401
+    budget_models,
+    company_research_models,
     daily_bar_models,
     decision_models,
+    earnings_models,
     holding_models,
+    recovery_models,
     research_data_models,
     risk_models,
     workflow_models,
@@ -27,7 +31,7 @@ from .config import (
 from .models import Base, Security, Watchlist, XAccount
 
 SessionFactory = sessionmaker[Session]
-SCHEMA_REVISION = "e83f20a7b691"
+SCHEMA_REVISION = "ec4710b5a692"
 
 
 def check_database_compatibility(engine: Engine) -> str:

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from math import pow
-from typing import Any
+from math import isfinite, pow
+from typing import Any, TypedDict
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..models import Event, EventSecurityImpact, Security, SecuritySignalSnapshot
+from ..schemas import ImpactPayload
 from .evidence import EVIDENCE_RULE_VERSION, is_narrative_only
 from .market_research import quote_session_age
 
@@ -19,6 +20,9 @@ SIGNAL_TTL_MULTIPLIER = 3
 MIN_SIGNAL_CONFIDENCE = 0.15
 FRESHNESS_RULE_VERSION = "exchange-close-sessions-v1"
 LEGACY_FRESHNESS_RULE_VERSION = "weekday-sessions-v1"
+SCORING_VERSION = "evidence-core-max-v3"
+LEGACY_SCORING_VERSION = "legacy-mean-v2"
+UNKNOWN_IMPACT_SCORING_VERSION = "legacy-impact-unknown"
 SCORE_WEIGHTS = {
     "demand_certainty": 20.0,
     "transmission_clarity": 20.0,
@@ -30,6 +34,35 @@ SCORE_WEIGHTS = {
     "verification_speed": 5.0,
 }
 DIRECTION_SIGN = {"bullish": 1.0, "neutral": 0.0, "bearish": -1.0}
+EXECUTION_WEIGHTS = {key: value for key, value in SCORE_WEIGHTS.items()
+                     if key not in {"market_neglect", "novelty_unpriced"}}
+LEGACY_SCORING_BLOCKER = "旧分析缺少可核对的完整评分维度，需重新分析后才能进入当前执行评分"
+
+
+class ImpactScoring(TypedDict):
+    execution_score: float | None
+    research_score: float | None
+    scoring_rule_version: str
+    scoring_status: str
+    scoring_blockers: list[str]
+
+
+def impact_scoring(impact: EventSecurityImpact) -> ImpactScoring:
+    execution, research, version = _impact_scores(impact)
+    ready = version == SCORING_VERSION
+    return {"execution_score": execution if ready else None,
+            "research_score": research if ready else None,
+            "scoring_rule_version": version,
+            "scoring_status": "ready" if ready else "blocked",
+            "scoring_blockers": [] if ready else [LEGACY_SCORING_BLOCKER]}
+
+
+def scoring_rule_version(components: Mapping[str, Any] | None) -> str:
+    components = components or {}
+    explicit = components.get("scoring_rule_version")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    return LEGACY_SCORING_VERSION if "decision_score" in components else "legacy-v1"
 
 
 def freshness_rule_version(components: Mapping[str, Any] | None) -> str:
@@ -51,12 +84,61 @@ def evidence_rule_version(components: Mapping[str, Any] | None) -> str:
 
 
 def calculate_opportunity_score(values: Mapping[str, float], risk_penalty: float) -> float:
-    """Convert 0-5 model dimensions to a transparent 0-100 score."""
+    """Keep original core weights; speculative pricing never buys execution points."""
+    return _weighted_score(values, risk_penalty, EXECUTION_WEIGHTS)
+
+
+def calculate_research_score(values: Mapping[str, float], risk_penalty: float) -> float:
+    return _weighted_score(values, risk_penalty, SCORE_WEIGHTS)
+
+
+def _weighted_score(
+    values: Mapping[str, float], risk_penalty: float, weights: Mapping[str, float],
+) -> float:
     gross = sum(
         max(0.0, min(5.0, float(values.get(name, 0)))) / 5.0 * weight
-        for name, weight in SCORE_WEIGHTS.items()
+        for name, weight in weights.items()
     )
     return round(max(0.0, min(100.0, gross - max(0.0, min(20.0, risk_penalty)))), 2)
+
+
+def scoring_inputs(values: Mapping[str, float], risk_penalty: float) -> dict[str, Any]:
+    return {"scoring_rule_version": SCORING_VERSION, "dimensions": dict(values),
+            "risk_penalty": risk_penalty,
+            "research_score": calculate_research_score(values, risk_penalty),
+            "execution_score": calculate_opportunity_score(values, risk_penalty)}
+
+
+def _impact_scores(impact: EventSecurityImpact) -> tuple[float, float, str]:
+    """Recompute without changing old analysis or trusting its composite score."""
+    values = {key: getattr(impact, key, None) for key in SCORE_WEIGHTS}
+    penalty = impact.risk_penalty
+    valid = all(isinstance(value, int | float) and not isinstance(value, bool)
+                and isfinite(value) and 0 <= value <= 5 for value in values.values())
+    valid = (valid and isinstance(penalty, int | float) and not isinstance(penalty, bool)
+             and isfinite(penalty) and 0 <= penalty <= 20)
+    recorded = (impact.research_inputs or {}).get("scoring") or {}
+    recorded = recorded if isinstance(recorded, Mapping) else {}
+    documented = (recorded.get("scoring_rule_version") == SCORING_VERSION
+                  and recorded.get("dimensions") == values
+                  and recorded.get("risk_penalty") == penalty)
+    if not documented and impact.raw_response:
+        raw = impact.raw_response
+        start, end = raw.find("{"), raw.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                parsed = ImpactPayload.model_validate_json(raw[start:end + 1])
+                raw_values = parsed.model_dump()
+                documented = all(isfinite(float(raw_values[key]))
+                                 for key in EXECUTION_WEIGHTS if key != "evidence_quality")
+            except ValueError:
+                pass
+    if not valid or not documented:
+        return 0.0, 0.0, UNKNOWN_IMPACT_SCORING_VERSION
+    checked_values = {key: float(value) for key, value in values.items()
+                      if isinstance(value, int | float)}
+    return (calculate_opportunity_score(checked_values, penalty),
+            calculate_research_score(checked_values, penalty), SCORING_VERSION)
 
 
 def evidence_quality(source_count: int) -> float:
@@ -91,6 +173,7 @@ def event_is_available(event: Event, as_of: datetime) -> bool:
     """Reject withdrawn and future-dated evidence without rewriting source records."""
     return (
         event.status != "excluded"
+        and not event.analysis_stale
         and not is_narrative_only(event)
         and (
             (event.first_disclosed_at or event.occurred_at) is None
@@ -118,6 +201,7 @@ def _base_contribution(component: Mapping[str, Any]) -> float:
 
 def summarize_components(
     components: list[dict[str, Any]],
+    *, scoring_version: str = SCORING_VERSION,
 ) -> tuple[float, float, float, float, str]:
     """Return research score, decision score, confidence, conflict, and direction."""
     directional = [
@@ -127,6 +211,35 @@ def summarize_components(
     ]
     if not directional:
         return 0.0, 0.0, 0.0, 0.0, "neutral"
+
+    if scoring_version == SCORING_VERSION:
+        if any(item.get("scoring_status") == "blocked" for item in components
+               if not item.get("expired")):
+            return 0.0, 0.0, 0.0, 0.0, "neutral"
+        strongest = {}
+        for side in ("bullish", "bearish"):
+            same_side = [item for item in directional if item["direction"] == side]
+            strongest[side] = max(same_side, key=lambda item: (
+                abs(float(item["contribution"])),
+                float(item["confidence"]) * float(item["decay"]),
+                _base_contribution(item),
+            )) if same_side else None
+        bull, bear = strongest["bullish"], strongest["bearish"]
+        positive = abs(float(bull["contribution"])) if bull else 0.0
+        negative = abs(float(bear["contribution"])) if bear else 0.0
+        conflict = 2 * min(positive, negative) / (positive + negative) \
+            if positive + negative else 0.0
+        winner = bull if positive >= negative else bear
+        if winner is None:
+            return 0.0, 0.0, 0.0, 0.0, "neutral"
+        score = (positive - negative) * (1 - conflict)
+        confidence = max(0.0, min(1.0, float(winner["confidence"])
+                                    * float(winner["decay"]) * (1 - conflict)))
+        research = float(winner.get("research_opportunity_score", winner["opportunity_score"]))
+        research *= 1 if positive >= negative else -1
+        if confidence < MIN_SIGNAL_CONFIDENCE or abs(score) <= 5:
+            return research, 0.0, confidence, conflict, "neutral"
+        return research, score, confidence, conflict, "bullish" if score > 0 else "bearish"
 
     base_weight = sum(float(item["confidence"]) for item in directional)
     if base_weight <= 0:
@@ -167,6 +280,7 @@ def aggregate_security(
         return None
     contributions: list[dict[str, Any]] = []
     for item in impacts:
+        execution_score, research_score, scoring_version = _impact_scores(item)
         horizon_impact = item.impacts[str(horizon)]
         confidence = float(horizon_impact["confidence"])
         direction = str(horizon_impact["direction"])
@@ -181,14 +295,18 @@ def aggregate_security(
             0.0 if age_sessions is None or expired else freshness_decay(age_sessions, horizon)
         )
         sign = DIRECTION_SIGN.get(direction, 0.0)
-        base_contribution = sign * item.opportunity_score * confidence
+        base_contribution = sign * execution_score * confidence
         contribution = base_contribution * decay
         contributions.append(
             {
                 "event_id": item.event_id,
                 "evidence_rule_version": item.evidence_rule_version or "legacy-v1",
                 "direction": direction,
-                "opportunity_score": item.opportunity_score,
+                "opportunity_score": execution_score,
+                "research_opportunity_score": research_score,
+                "recorded_opportunity_score": item.opportunity_score,
+                "scoring_rule_version": scoring_version,
+                "scoring_status": "ready" if scoring_version == SCORING_VERSION else "blocked",
                 "confidence": confidence,
                 "age_sessions": age_sessions,
                 "freshness_rule_version": FRESHNESS_RULE_VERSION,
@@ -211,6 +329,11 @@ def aggregate_security(
             and item["direction"] in {"bullish", "bearish"}
         }
     )
+    versions = {item["scoring_rule_version"] for item in contributions if not item["expired"]}
+    scoring_version = (next(iter(versions)) if len(versions) == 1
+                       else "mixed:" + "+".join(sorted(versions)) if versions else SCORING_VERSION)
+    scoring_blockers = [LEGACY_SCORING_BLOCKER] \
+        if UNKNOWN_IMPACT_SCORING_VERSION in versions else []
     return SecuritySignalSnapshot(
         security_id=security.id,
         as_of=as_of,
@@ -221,6 +344,9 @@ def aggregate_security(
         conflict=round(conflict, 4),
         evidence_event_ids=active_event_ids,
         components={
+            "scoring_rule_version": scoring_version,
+            "scoring_status": "blocked" if scoring_blockers else "ready",
+            "scoring_blockers": scoring_blockers,
             "evidence_rule_version": evidence_rule_version({"events": contributions}),
             "freshness_rule_version": FRESHNESS_RULE_VERSION,
             "market": security.market,
@@ -250,13 +376,18 @@ def _snapshot_state(snapshot: SecuritySignalSnapshot) -> tuple[object, ...]:
     )
 
 
+def signal_rank_key(snapshot: SecuritySignalSnapshot) -> tuple[float, float, int]:
+    return (-abs(snapshot.score), -(snapshot.confidence or 0.0),
+            snapshot.security_id or snapshot.security.id)
+
+
 def rebuild_signal_snapshots(
     session: Session, as_of: datetime | None = None
 ) -> list[SecuritySignalSnapshot]:
     timestamp = as_of or datetime.now(UTC)
     securities = session.scalars(
         select(Security)
-        .where(Security.active.is_(True))
+        .where(Security.active.is_(True) | Security.snapshots.any())
         .options(selectinload(Security.impacts).selectinload(EventSecurityImpact.event))
     ).all()
     ordered_snapshots = select(
@@ -283,7 +414,7 @@ def rebuild_signal_snapshots(
     created: list[SecuritySignalSnapshot] = []
     for security in securities:
         for horizon in HORIZONS:
-            snapshot = aggregate_security(security, horizon, timestamp)
+            snapshot = aggregate_security(security, horizon, timestamp) if security.active else None
             previous = latest.get((security.id, horizon))
             if snapshot is None and previous is not None:
                 snapshot = SecuritySignalSnapshot(
@@ -297,6 +428,8 @@ def rebuild_signal_snapshots(
                     rank=None,
                     evidence_event_ids=[],
                     components={"research_score": 0.0, "decision_score": 0.0, "events": [],
+                                "scoring_rule_version": SCORING_VERSION,
+                                "scoring_status": "ready", "scoring_blockers": [],
                                 "evidence_rule_version": EVIDENCE_RULE_VERSION,
                                 "freshness_rule_version": FRESHNESS_RULE_VERSION,
                                 "market": security.market,
@@ -323,12 +456,7 @@ def rebuild_signal_snapshots(
                             and item.direction == side
                             and security_markets.get(item.security_id) == market
                         ),
-                        key=lambda item: (
-                            abs(item.score),
-                            item.confidence,
-                            -item.security_id,
-                        ),
-                        reverse=True,
+                        key=signal_rank_key,
                     )
                     ranks = {
                         item.security_id: rank for rank, item in enumerate(ranked, 1)

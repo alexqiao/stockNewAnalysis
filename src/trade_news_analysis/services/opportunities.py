@@ -22,7 +22,7 @@ from ..models import (
     Theme,
 )
 from .research_quality import company_data_quality
-from .scoring import summarize_components
+from .scoring import SCORING_VERSION, scoring_rule_version, summarize_components
 
 DASHBOARD_OPPORTUNITY_LIMIT = 10
 DASHBOARD_OPPORTUNITY_SOURCE_LIMIT = 200
@@ -146,6 +146,10 @@ def list_security_opportunities(
     for security_id, snapshot in snapshots.items():
         if security_id not in securities or snapshot.direction != direction:
             continue
+        if scoring_rule_version(snapshot.components) != SCORING_VERSION or (
+            (snapshot.components or {}).get("scoring_status") == "blocked"
+        ):
+            continue
         signal = signal_dict(snapshot)
         if signal is not None:
             rows.append({"security": security_brief(securities[security_id]), "signal": signal})
@@ -216,8 +220,15 @@ def _scope_signal_to_events(
     ]
     if not selected:
         return {**signal, "evidence_event_ids": []}
+    original_components = signal.get("components") or {}
+    version = scoring_rule_version(original_components)
+    # Legacy snapshots retain their original formula even when a theme narrows them.
+    formula_version = SCORING_VERSION if (
+        version == SCORING_VERSION or version.startswith("mixed:")
+        and SCORING_VERSION in version
+    ) else version
     research_score, score, confidence, conflict, direction = summarize_components(
-        selected
+        selected, scoring_version=formula_version
     )
     return {
         **signal,
@@ -232,6 +243,8 @@ def _scope_signal_to_events(
             and item.get("direction") in {"bullish", "bearish"}
         ),
         "components": {
+            **original_components,
+            "scoring_rule_version": version,
             "research_score": round(research_score, 2),
             "decision_score": round(score, 2),
             "events": selected,
@@ -294,6 +307,7 @@ def _dominant_impact_theme(
             )
 
     ranked: list[tuple[int, float, str, set[int]]] = []
+    current_scoring = scoring_rule_version(signal.get("components")) == SCORING_VERSION
     for cluster in clusters:
         related_event_ids = {
             event_id for event_id, themes in assignments.items() if themes & cluster
@@ -312,14 +326,17 @@ def _dominant_impact_theme(
         ranked.append(
             (
                 len(related_event_ids),
-                sum(component_weights.get(event_id, 0.0) for event_id in related_event_ids),
+                (max((component_weights.get(event_id, 0.0) for event_id in related_event_ids),
+                     default=0.0) if current_scoring else
+                 sum(component_weights.get(event_id, 0.0) for event_id in related_event_ids)),
                 representative,
                 related_event_ids,
             )
         )
     _, _, representative, related_event_ids = min(
         ranked,
-        key=lambda item: (-item[0], -item[1], item[2]),
+        key=lambda item: (-item[1], item[2]) if current_scoring
+        else (-item[0], -item[1], item[2]),
     )
     return representative, related_event_ids
 
@@ -329,7 +346,7 @@ def aggregate_trend_opportunities(
     themes_by_impact: dict[tuple[int, int], list[str]],
     limit: int | None = DASHBOARD_OPPORTUNITY_LIMIT,
 ) -> list[dict[str, Any]]:
-    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     for row in rows:
         security = row["security"]
         signal = row["signal"]
@@ -360,11 +377,13 @@ def aggregate_trend_opportunities(
             related_event_ids = evidence_event_ids
         scoped_signal = _scope_signal_to_events(signal, related_event_ids)
 
-        key = (opportunity_kind, name)
+        version = scoring_rule_version(scoped_signal.get("components"))
+        key = (opportunity_kind, name, version)
         group = groups.setdefault(
             key,
             {
                 "name": name,
+                "scoring_rule_version": version,
                 "kind": opportunity_kind,
                 "type": opportunity_type,
                 "markets": set(),
@@ -414,6 +433,7 @@ def aggregate_trend_opportunities(
         result.append(
             {
                 "name": group["name"],
+                "scoring_rule_version": group["scoring_rule_version"],
                 "kind": group["kind"],
                 "type": group["type"],
                 "markets": sorted(group["markets"]),

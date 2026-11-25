@@ -25,7 +25,11 @@ from trade_news_analysis.models import (
 )
 from trade_news_analysis.services.coordinator import PipelineCoordinator
 from trade_news_analysis.services.evaluation import OutcomeEvaluator
-from trade_news_analysis.services.scoring import rebuild_signal_snapshots
+from trade_news_analysis.services.scoring import (
+    SCORE_WEIGHTS,
+    rebuild_signal_snapshots,
+    scoring_inputs,
+)
 
 from .test_api import EmptyProvider, FakeFundamentalProvider
 
@@ -69,6 +73,11 @@ def decision_security(session_factory: SessionFactory) -> tuple[int, int]:
             status="complete",
             is_current=True,
             opportunity_score=80,
+            **{key: 5.0 for key in SCORE_WEIGHTS},
+            risk_penalty=0,
+            research_inputs={"scoring": scoring_inputs(
+                {key: 5.0 for key in SCORE_WEIGHTS}, 0,
+            )},
             impacts={
                 str(horizon): {
                     "direction": "bullish",
@@ -102,6 +111,12 @@ def ready_watchlist(client: TestClient, security_id: int, holding_status: str) -
                 "shares_outstanding": 100,
                 "revenue": 1000,
                 "net_income": 100,
+            },
+            "override_basis": {
+                "reporting_currency": "USD", "quote_currency": "USD", "amount_unit": "units",
+                "net_income_basis": "common_stockholders",
+                "share_count_type": "current_outstanding",
+                "share_count_unit": "ordinary", "quote_share_unit": "ordinary",
             },
             "assumptions": [
                 {

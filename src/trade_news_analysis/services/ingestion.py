@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable
 from datetime import timedelta
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -22,7 +22,17 @@ from ..models import (
     utc_now,
 )
 from .analysis_versions import invalidate_event_analysis
-from .normalization import NormalizedArticle, ensure_aware, title_similarity
+from .news_materiality import is_repeat_report, same_news_text
+from .normalization import (
+    BLS_EMPLOYMENT_SOURCE,
+    NormalizedArticle,
+    article_fingerprint,
+    ensure_aware,
+    legacy_fallback_fingerprint,
+    normalize_url,
+    parse_datetime,
+    title_similarity,
+)
 from .providers import SecurityMasterProvider, SecurityRecord, build_security_master_provider
 from .semantic import SemanticTitleMatcher, SentenceTransformerTitleMatcher
 from .sources import NewsSource, build_default_sources
@@ -55,11 +65,12 @@ class IngestionService:
             return run.id
 
     def _cluster_id(self, session: Session, item: NormalizedArticle) -> str:
-        published = item.published_at or utc_now()
+        anchor = ensure_aware(item.published_at or item.fetched_at or utc_now())
+        start, end = anchor - timedelta(hours=72), anchor + timedelta(hours=72)
         nearby = session.scalars(
             select(Article).where(
-                Article.published_at >= ensure_aware(published) - timedelta(hours=72),
-                Article.published_at <= ensure_aware(published) + timedelta(hours=72),
+                Article.published_at.between(start, end)
+                | (Article.published_at.is_(None) & Article.fetched_at.between(start, end))
             )
         ).all()
         lexical_scores = [title_similarity(candidate.title, item.title) for candidate in nearby]
@@ -92,7 +103,7 @@ class IngestionService:
             )
         if matches:
             return max(matches, key=lambda match: match[:3])[3].story_cluster_id
-        return hashlib.sha256(item.title.casefold().encode("utf-8")).hexdigest()[:32]
+        return uuid4().hex
 
     @staticmethod
     def _source_health(
@@ -215,20 +226,81 @@ class IngestionService:
             health.items_last_run = 0
             session.commit()
 
+    @staticmethod
+    def _existing_article(session: Session, item: NormalizedArticle) -> Article | None:
+        article = session.scalar(select(Article).where(Article.fingerprint == item.fingerprint))
+        if article is not None:
+            return article
+        if item.source == BLS_EMPLOYMENT_SOURCE and item.fingerprint_hint.startswith(
+            "bls-employment:"
+        ):
+            # Earlier fingerprints included the numeric vintage of the monthly release.
+            raw = item.raw_data
+            article = session.scalar(select(Article).where(
+                Article.source == item.source,
+                Article.raw_data["reference_year"].as_integer() == raw["reference_year"],
+                Article.raw_data["reference_month"].as_integer() == raw["reference_month"],
+            ).order_by(Article.fetched_at.desc(), Article.id.desc()).limit(1))
+        elif not (item.url or item.fingerprint_hint):
+            # Old Tushare rows labelled the provider's wall clock as UTC.
+            old_time = item.published_at
+            if item.source.startswith("Tushare:") and item.raw_data.get("datetime"):
+                old_time = parse_datetime(item.raw_data["datetime"])
+            old_key = legacy_fallback_fingerprint(item.source, item.title, old_time)
+            legacy = session.scalar(select(Article).where(Article.fingerprint == old_key))
+            if legacy is not None and (
+                article_fingerprint(legacy.source, legacy.title, legacy.published_at, "",
+                                    summary=legacy.summary)
+                == article_fingerprint(item.source, item.title, old_time, "", summary=item.summary)
+                and (not item.provider_record_id or legacy.raw_data == item.raw_data)
+            ):
+                article = legacy
+        if article is not None:
+            article.fingerprint = item.fingerprint
+        return article
+
     def _persist_article(
         self, session: Session, item: NormalizedArticle
     ) -> tuple[bool, int | None]:
-        article = session.scalar(select(Article).where(Article.fingerprint == item.fingerprint))
+        article = self._existing_article(session, item)
         created = article is None
         article_changed = False
         if article is not None:
-            article_changed = bool(
-                (item.title and item.title != article.title)
-                or (item.summary and item.summary != article.summary)
+            title = item.title or article.title
+            summary = item.summary or article.summary
+            source_changed = bool(item.source and item.source != article.source)
+            published_changed = item.published_at is not None and (
+                article.published_at is None
+                or ensure_aware(item.published_at) != ensure_aware(article.published_at)
             )
+            url_changed = bool(
+                item.url and normalize_url(item.url) != normalize_url(article.canonical_url)
+            )
+            article_changed = bool(
+                not same_news_text(title, article.title)
+                or not same_news_text(summary, article.summary)
+                or source_changed or published_changed or url_changed
+            )
+            if item.source == BLS_EMPLOYMENT_SOURCE:
+                article_changed = any(
+                    article.raw_data.get(key) != item.raw_data.get(key) for key in (
+                        "payroll_level_thousands", "payroll_change_thousands",
+                        "unemployment_rate", "revisions",
+                    )
+                )
+            # Cosmetic edits must not change the raw-evidence fingerprint of a manual review.
             if article_changed:
-                article.title = item.title or article.title
-                article.summary = item.summary or article.summary
+                article.title = title
+                article.summary = summary
+                article.source = item.source or article.source
+                article.published_at = (
+                    None if item.source == BLS_EMPLOYMENT_SOURCE
+                    else item.published_at or article.published_at
+                )
+                if item.fetched_at is not None:
+                    article.fetched_at = item.fetched_at
+                if url_changed:
+                    article.canonical_url = item.url
                 article.raw_data = item.raw_data
         if article is None:
             article = Article(
@@ -238,6 +310,7 @@ class IngestionService:
                 title=item.title,
                 summary=item.summary,
                 published_at=item.published_at,
+                fetched_at=item.fetched_at or utc_now(),
                 story_cluster_id=self._cluster_id(session, item),
                 raw_data=item.raw_data,
             )
@@ -263,24 +336,36 @@ class IngestionService:
             )
         )
         if link is None:
+            repeated = not event_created and not event.fact_time_verified and any(
+                is_repeat_report(article, previous)
+                for previous in session.scalars(
+                    select(Article).join(EventArticle).where(EventArticle.event_id == event.id)
+                )
+            )
             session.add(EventArticle(event_id=event.id, article_id=article.id))
-            should_queue = not event_created and event.status in {
+            should_queue = not event_created and not repeated and event.status in {
                 "complete", "partial", "error", "unavailable",
             }
             if should_queue:
-                invalidate_event_analysis(session, [event.id], "事件新增报道，请重新核对证据")
-            elif not event_created:
+                invalidate_event_analysis(session, [event.id], "事件新增报道")
+            elif not event_created and not repeated:
                 initial_analysis = event.status == "pending"
                 invalidate_event_analysis(session, [event.id], "事件证据已变化")
                 if initial_analysis:
                     event.status = "pending"
+                    event.analysis_stale = False
+                    event.analysis_stale_reason = None
+            elif repeated:
+                session.expire(event, ["article_links"])
         else:
             should_queue = False
             if article_changed:
                 initial_analysis = event.status == "pending"
-                invalidate_event_analysis(session, [event.id], "原报道正文已修订，请重新核对证据")
+                invalidate_event_analysis(session, [event.id], "原报道正文已修订")
                 if initial_analysis:
                     event.status = "pending"
+                    event.analysis_stale = False
+                    event.analysis_stale_reason = None
         return created, event.id if event_created or should_queue else None
 
     def execute_run(self, run_id: int, *, finalize: bool = True) -> None:

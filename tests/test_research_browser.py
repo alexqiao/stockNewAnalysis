@@ -391,3 +391,57 @@ def test_calibration_shows_friendly_freshness_and_evaluation_versions(
     expect(page.locator("#calibration-content")).to_contain_text("新鲜度规则：交易所收盘时效 v1")
     expect(page.locator("#calibration-content")).to_contain_text("新鲜度规则：历史工作日时效 v1")
     expect(page.locator("#calibration-content")).to_contain_text("评估口径：实际历史窗口 v2")
+
+
+def test_calibration_displays_counterfactual_scope_and_auditable_samples(
+    research_browser: tuple[Any, dict[str, Any]],
+) -> None:
+    from playwright.sync_api import expect
+
+    page, _state = research_browser
+    page.set_content('''<div id="calibration-content"></div>
+      <script type="application/json" id="calibration-data">{
+        "action_counterfactual": {
+          "recording_version": "risk-capacity-scenarios-v1",
+          "evaluation_version": "fixed-window-position-difference-v1",
+          "scope_note": "风险数量情景，非成交记录；固定窗口，不模拟盘中止损。",
+          "groups": [{
+            "scenario_type": "risk_capacity_buy", "currency": "USD",
+            "adjustment_sample_count": 1, "unchanged_sample_count": 0,
+            "samples": [{
+              "recorded_quantity": 100, "proposed_delta_quantity": 50,
+              "quantity_basis": "冻结风险上限，不代表明确交易指令",
+              "trade_cost_amount": 50, "baseline_pnl_amount": 1000,
+              "scenario_pnl_amount": 1450, "incremental_pnl_amount": 450,
+              "incremental_portfolio_return_pct": null, "comparison": "improved"
+            }]
+          }, {
+            "scenario_type": "unchanged_position", "unchanged_sample_count": 1,
+            "samples": [{"proposed_delta_quantity": 0,
+              "incremental_pnl_amount": 0, "comparison": "unchanged"}]
+          }]
+        }
+      }</script>''')
+    script = Path(__file__).parents[1] / "src/trade_news_analysis/static/research.js"
+    page.add_script_tag(content=script.read_text())
+    panel = page.locator("#calibration-content details").first
+    expect(panel.locator("summary")).to_have_text("动作与维持持仓的情景对照")
+    panel.locator("summary").click()
+    for text in (
+        "适用范围：风险数量情景，非成交记录；固定窗口，不模拟盘中止损。",
+        "行动记录口径：风险容量情景 v1",
+        "评估口径：固定窗口持仓差分 v1",
+        "情景类型：风险上限买入情景",
+        "独立样本明细",
+        "冻结持仓股数：100",
+        "情景调整股数（非成交）：50",
+        "数量依据：冻结风险上限，不代表明确交易指令",
+        "初次调整费用及滑点：50",
+        "维持持仓的盈亏：1000",
+        "情景持仓的盈亏：1450",
+        "相对维持持仓的增量盈亏：450",
+        "相对组合净值的增量贡献 %：未知",
+        "相对基线：无调整，与基线相同",
+    ):
+        expect(panel.get_by_text(text, exact=True).first).to_be_visible()
+    expect(panel).not_to_contain_text("胜率")

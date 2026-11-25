@@ -28,6 +28,7 @@ STANCE_LABELS = {
     "neutral": "博主未表达明确方向",
     "unavailable": "暂无明确个股观点",
 }
+CASHTAG = re.compile(r"(?<![\w$])\$([A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)*)(?![\w$])")
 
 
 def _utc(value: datetime) -> datetime:
@@ -110,7 +111,7 @@ def batch_social_context(
     """Associate recent posts without promoting claims or changing research scores.
 
     Exact identities are resolved against the whole security master to reject
-    ambiguous tickers. Theme-only posts remain background and do not vote on a
+    ambiguous tickers. Unscreened cashtags and theme-only posts do not vote on a
     company's direction. Each author's current stance contributes at most once.
     """
     if not security_ids:
@@ -124,7 +125,9 @@ def batch_social_context(
     if not targets:
         return {}
     identities: dict[str, set[int]] = defaultdict(set)
+    symbols: dict[str, set[int]] = defaultdict(set)
     for security in securities:
+        symbols[_identity(security.symbol)].add(security.id)
         for value in [security.name, security.symbol, *(security.aliases or [])]:
             if isinstance(value, str) and _identity(value):
                 identities[_identity(value)].add(security.id)
@@ -173,6 +176,7 @@ def batch_social_context(
     for post in posts:
         screening = post.screening if isinstance(post.screening, dict) else {}
         classification = str(screening.get("classification") or "unscreened")
+        unscreened = post.screening_status == "pending" or classification == "unscreened"
         if classification in {"irrelevant", "promotion"}:
             continue
         matches: dict[int, str] = {}
@@ -191,10 +195,19 @@ def batch_social_context(
         for theme in _strings(screening.get("themes")):
             for security_id in theme_securities.get(_identity(theme), set()):
                 matches.setdefault(security_id, "theme")
+        if unscreened:
+            for symbol in CASHTAG.findall(post.text):
+                found = symbols.get(_identity(symbol), set())
+                if len(found) == 1:
+                    for security_id in found & targets:
+                        matches.setdefault(security_id, "cashtag")
         for security_id, basis in matches.items():
-            raw_stance = str(screening.get("stance") or "unavailable")
+            raw_mention = basis == "cashtag"
+            raw_stance = (
+                "unavailable" if unscreened else str(screening.get("stance") or "unavailable")
+            )
             # An event/theme can affect several companies in opposite directions.
-            direct_entity = security_id in direct_securities
+            direct_entity = security_id in direct_securities or raw_mention
             directional = direct_securities == {security_id} and raw_stance in {
                 "bullish",
                 "bearish",
@@ -209,7 +222,9 @@ def batch_social_context(
                     "author": post.account.handle,
                     "account_type": post.account.account_type,
                     "published_at": _utc(post.published_at).isoformat(),
-                    "summary": str(screening.get("claim_summary") or post.text)[:500],
+                    "summary": str(
+                        post.text if unscreened else screening.get("claim_summary") or post.text
+                    )[:500],
                     "classification": classification,
                     "screening_status": post.screening_status,
                     "related_event_id": post.related_event_id,
@@ -221,9 +236,14 @@ def batch_social_context(
                         "event": "关联事件",
                         "entity": "直接提及",
                         "theme": "主题参考",
+                        "cashtag": "原文提及、尚未筛选",
                     }[basis],
-                    "factual_claims": _strings(screening.get("factual_claims")),
-                    "verification_needs": _strings(screening.get("verification_needs")),
+                    "factual_claims": (
+                        [] if unscreened else _strings(screening.get("factual_claims"))
+                    ),
+                    "verification_needs": (
+                        [] if unscreened else _strings(screening.get("verification_needs"))
+                    ),
                     "external_links": _strings(post.external_links),
                     "is_confirmed_fact": False,
                 }

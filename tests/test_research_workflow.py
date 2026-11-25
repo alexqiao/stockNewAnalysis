@@ -205,6 +205,33 @@ def test_read_helpers_do_not_write_task_state(session: Session) -> None:
     assert not session.new and not session.dirty
 
 
+def test_read_plan_preserves_current_instructions_and_saved_lifecycle(session: Session) -> None:
+    event, plan = event_plan(session)
+    raw = plan["tasks"][0]
+    raw.update(reference="公司披露订单", on_pass="旧的处理方法", priority=1,
+               condition_ids=["older-condition"])
+    identifier = security_id(session)
+    saved = sync_action_tasks(session, identifier, 5, plan, NOW)["tasks"][0]
+    update_task(session, saved["id"], status="done", note="已检查原公告", now=NOW)
+    session.commit()
+    current = {**raw, "reference": "补充研究：公司披露订单", "priority": 1025,
+               "on_pass": "保存结构化证据后更新判断", "condition_ids": ["current-condition"]}
+
+    result = read_action_plan(session, identifier, 5, {"tasks": [current]}, NOW)["tasks"][0]
+
+    assert result["source_id"] == event.id
+    assert all(result[field] == current[field] for field in (
+        "reference", "priority", "on_pass", "condition_ids",
+    ))
+    assert result["id"] == saved["id"] and result["status"] == "done"
+    assert result["note"] == "已检查原公告" and not result["needs_refresh"]
+    assert result["review_due_at"] == saved["review_due_at"]
+    assert result["history"][0]["snapshot"]["payload"]["reference"] == "公司披露订单"
+    assert not session.new and not session.dirty
+    stored = session.get(ActionTask, saved["id"])
+    assert stored is not None and stored.payload["condition_ids"] == ["older-condition"]
+
+
 def test_task_updates_need_reason_and_valid_state(session: Session) -> None:
     task = sync_action_tasks(session, security_id(session), 5, generic_plan(), NOW)["tasks"][0]
     with pytest.raises(ValueError, match="备注"):

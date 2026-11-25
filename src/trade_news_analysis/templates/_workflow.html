@@ -1,6 +1,6 @@
 {% set task_labels = {'pending': '待核实', 'done': '已完成核验', 'dismissed': '已搁置', 'expired': '已过期'} %}
 {% set claim_labels = {'pending': '待核实', 'partially_supported': '部分有依据', 'verified': '已人工核实', 'refuted': '已被反证', 'expired': '已过期'} %}
-{% set audit_labels = {'created': '建立核验项', 'manual_review': '人工更新', 'source_changed': '来源变化，重新核验', 'restored': '恢复核验', 'deadline': '复核期限已到', 'not_in_plan': '已不在当前行动计划', 'source_unavailable': '原始来源已不可用'} %}
+{% set audit_labels = {'created': '建立核验项', 'manual_review': '人工更新', 'source_changed': '来源变化，重新核验', 'restored': '恢复核验', 'deadline': '复核期限已到', 'not_in_plan': '已不在当前行动计划', 'source_unavailable': '原始来源已不可用', 'calendar_recovered': '交易日历恢复，已补算期限'} %}
 
 {% macro audit_history(history, labels, history_url=none) %}
 <details class="research-details workflow-history"{% if history_url %} data-workflow-history-url="{{ history_url }}"{% endif %}><summary>{% if history_url %}最近核验记录（展开读取全部）{% else %}核验记录 · <span data-history-count>{{ history|length }}</span> 条{% endif %}</summary>
@@ -19,14 +19,23 @@
 
 {% macro task_controls(task) %}
 <div class="workflow-task" data-workflow-item="task" data-workflow-id="{{ task.id or '' }}">
-  <p class="muted"><strong data-workflow-status>{{ task.status_label or task_labels.get(task.status, '待核实') }}</strong>{% if task.review_due_at %} · 复核期限：<time data-workflow-due data-workflow-time datetime="{{ task.review_due_at }}">{{ task.review_due_at }}</time>{% endif %}</p>
+  <p class="muted"><strong data-workflow-status>{{ task.status_label or task_labels.get(task.status, '待核实') }}</strong> · 复核期限：<time data-workflow-due data-workflow-time datetime="{{ task.review_due_at or '' }}">{{ task.review_due_at or '待确定' }}</time></p>
   <p data-workflow-note{% if not task.note %} hidden{% endif %}>{{ task.note or '' }}</p>
+  <p class="notice" data-deadline-note{% if not task.review_deadline_note %} hidden{% endif %}>{{ task.review_deadline_note or '' }}</p>
+  {% if task.source_kind == 'event' and task.source_id %}
+  {% if task.kind == 'evidence' %}
+  <p>{% for condition_id in task.condition_ids or [] %}<a href="/events/{{ task.source_id }}#event-proof-{{ task.source_id }}-{{ condition_id }}">登记条件 {{ loop.index }} 的证据 →</a>{% if not loop.last %} · {% endif %}{% else %}<a href="/events/{{ task.source_id }}#event-proof-{{ task.source_id }}">登记关键条件证据 →</a>{% endfor %}</p>
+  <p class="muted">在对应条件中保存支持、反证或非关键理由后更新判断；下方进度与备注只记录本次检查，不改变证据状态。</p>
+  {% elif task.kind == 'first_disclosure' %}
+  <p><a href="/events/{{ task.source_id }}#event-timing">确认事实首次披露时间 →</a><small> 保存已核对的原始时间和出处。</small></p>
+  {% else %}<p><a href="/events/{{ task.source_id }}">查看事件及原始资料 →</a></p>{% endif %}
+  {% endif %}
   {% if not task.id or task.needs_refresh %}
   <p class="notice">{{ '来源或期限已有变化，请先刷新保存，再记录新的核验结果。' if task.id else '先保存当前自选行动，完成状态和核验记录才会保留。' }} 非自选证券请先<a href="/watchlist">加入自选</a>。</p>
   <button type="button" class="secondary" data-workflow-capture>刷新并保存当前自选行动</button>
   <p data-workflow-message role="status" aria-live="polite" hidden></p>
   {% else %}
-  <details class="research-details"><summary>记录核验结果 / 修改复核期限</summary>
+  <details class="research-details"><summary>记录检查进度 / 修改复核期限</summary>
     <form data-workflow-form="task" data-record-id="{{ task.id }}" data-revision="{{ task.revision or 1 }}" data-current-due="{{ task.review_due_at or '' }}">
       <div class="pe-input-grid">
         <label>检查进度<select name="status" required>{% for value, label in task_labels.items() %}<option value="{{ value }}"{% if task.status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
@@ -35,7 +44,7 @@
       <p><label>核验依据或搁置原因<br><textarea name="note" rows="3" cols="60" maxlength="3000" required placeholder="具体核对了哪些原始资料，结果是什么？">{{ task.note or '' }}</textarea></label></p>
       <p class="muted">待核实：还没查清；已完成核验：已完成这次检查，请在备注写明支持还是不支持原假设；已搁置：暂不跟踪并说明原因；已过期：期限已到或已不适用于当前计划。</p>
       <p class="muted">“已完成核验”不表示事件一定发生，也不会直接改成买入或卖出。仍需按最新事实、价格和风险条件重新判断。</p>
-      <button type="submit" class="primary">保存核验结果</button>
+      <button type="submit" class="primary">保存检查进度</button>
       <p data-workflow-message role="status" aria-live="polite" hidden></p>
     </form>
   </details>
@@ -73,7 +82,8 @@
   <article class="analysis-panel social-post" data-workflow-item="claim" data-workflow-id="{{ claim.id }}" id="claim-{{ claim.id }}">
     <div class="meta"><a href="{{ claim.post_url }}" target="_blank" rel="noopener noreferrer">@{{ claim.author }} · 原帖 ↗</a><time data-workflow-time datetime="{{ claim.published_at }}">{{ claim.published_at }}</time></div>
     <h3>{{ claim.claim_text }}</h3>
-    <p><strong data-workflow-status>{{ claim.status_label or claim_labels.get(claim.status, '待核实') }}</strong> · 复核期限：<time data-workflow-due data-workflow-time datetime="{{ claim.review_due_at }}">{{ claim.review_due_at }}</time></p>
+    <p><strong data-workflow-status>{{ claim.status_label or claim_labels.get(claim.status, '待核实') }}</strong> · 复核期限：<time data-workflow-due data-workflow-time datetime="{{ claim.review_due_at or '' }}">{{ claim.review_due_at or '待补充交易日历' }}</time></p>
+    <p class="notice" data-deadline-note{% if not claim.review_deadline_note %} hidden{% endif %}>{{ claim.review_deadline_note or '' }}</p>
     <p class="muted">{{ claim.review_calendar_note or '' }}</p>
     {% if claim.source_truncated %}<p class="notice">原帖正文有截断，当前主张可能缺少上下文。请打开完整原帖，并核对官方披露后再下核验结论。</p>{% endif %}
     {% if claim.claim_kind == 'summary_to_verify' %}<p class="muted">这条核验项来自筛选摘要，其中的预测或观点仍需核实。</p>{% endif %}

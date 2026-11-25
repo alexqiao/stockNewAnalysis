@@ -104,6 +104,98 @@ def test_context_uses_exact_entities_and_preserves_unverified_claims(session: Se
     assert item.related_event_id is None
 
 
+@pytest.mark.parametrize("status", ["pending", "review"])
+def test_unscreened_cashtags_are_raw_mentions_without_direction_or_evidence(
+    session: Session, status: str,
+) -> None:
+    apple = security(session)
+    item = post(session, "raw-mention", entities=[], status=status)
+    item.text = "Watching $AAPL and $aapl. Original text only."
+    item.screening = {"error": "screening unavailable"}
+    session.flush()
+
+    context = batch_social_context(session, [apple.id], now=NOW)[apple.id]
+
+    assert context["post_count"] == context["direct_post_count"] == 1
+    assert context["directional_author_count"] == 0
+    assert context["stance"] == "unavailable"
+    assert context["stance_counts"] == {"bullish": 0, "bearish": 0, "neutral": 0, "mixed": 0}
+    assert context["formal_score_impact"] == 0
+    assert context["factual_claims"] == context["verification_needs"] == []
+    mention = context["posts"][0]
+    assert mention["match_basis"] == "cashtag"
+    assert mention["relation_label"] == "原文提及、尚未筛选"
+    assert mention["summary"] == item.text
+    assert mention["stance"] == mention["post_stance"] == "unavailable"
+    assert mention["is_confirmed_fact"] is False
+    assert item.screening_status == status
+    assert item.promoted_article_id is item.related_event_id is None
+    assert not session.new and not session.dirty and not session.deleted
+
+
+def test_pending_cashtag_does_not_reuse_partial_screening_claims(session: Session) -> None:
+    apple = security(session)
+    item = post(session, "partial-screening", entities=[], status="pending")
+    item.text = "$AAPL original mention"
+    session.flush()
+
+    context = batch_social_context(session, [apple.id], now=NOW)[apple.id]
+
+    assert context["post_count"] == 1
+    assert context["stance"] == "unavailable"
+    assert context["posts"][0]["summary"] == item.text
+    assert context["factual_claims"] == context["verification_needs"] == []
+
+
+@pytest.mark.parametrize("text", [
+    "AAPL 苹果公司 should improve",
+    "$UNKNOWN $APPLE",
+    "$AAPLEXTRA $AAPL_US $AAPL.US",
+    "prefix$AAPL $$AAPL $AAPL中国",
+])
+def test_raw_mentions_require_an_exact_known_symbol(session: Session, text: str) -> None:
+    apple = security(session)
+    apple.aliases = ["APPLE", "苹果公司"]
+    item = post(session, "no-exact-cashtag", entities=[], status="pending")
+    item.text, item.screening = text, {}
+    session.flush()
+
+    context = batch_social_context(session, [apple.id], now=NOW)[apple.id]
+
+    assert context["post_count"] == 0
+
+
+def test_raw_cashtag_rejects_cross_market_ambiguity_outside_requested_targets(
+    session: Session,
+) -> None:
+    apple = security(session)
+    session.add(Security(market="HK", exchange="HKEX", symbol="AAPL", name="Another Company"))
+    item = post(session, "ambiguous-raw-cashtag", entities=[], status="pending")
+    item.text, item.screening = "$AAPL", {}
+    session.flush()
+
+    assert batch_social_context(session, [apple.id], now=NOW)[apple.id]["post_count"] == 0
+
+
+def test_multiple_raw_cashtags_do_not_create_votes_or_duplicate_existing_relations(
+    session: Session,
+) -> None:
+    apple, microsoft = security(session), security(session, "MSFT")
+    item = post(session, "multiple-raw-cashtags", entities=["AAPL"], status="pending")
+    item.text = "$AAPL and $MSFT, repeated $MSFT"
+    session.flush()
+
+    contexts = batch_social_context(session, [apple.id, microsoft.id], now=NOW)
+
+    assert contexts[apple.id]["posts"][0]["match_basis"] == "entity"
+    assert contexts[microsoft.id]["posts"][0]["match_basis"] == "cashtag"
+    for context in contexts.values():
+        assert context["post_count"] == context["direct_post_count"] == 1
+        assert context["directional_author_count"] == 0
+        assert context["stance"] == "unavailable"
+        assert context["factual_claims"] == []
+
+
 def test_latest_author_view_does_not_turn_repeated_posts_into_consensus(session: Session) -> None:
     apple = security(session)
     post(session, "201", author="author_one", stance="bullish", hours_ago=5)

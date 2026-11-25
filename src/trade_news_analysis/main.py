@@ -7,12 +7,15 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
 from . import __version__
 from .api import api_router, web_router
+from .company_research_api import router as company_research_router
 from .config import Settings, get_settings
 from .daily_bars_api import router as daily_bars_router
 from .db import (
@@ -22,7 +25,9 @@ from .db import (
     check_database_compatibility,
     initialize_database,
 )
+from .earnings_api import router as earnings_router
 from .holdings_api import router as holdings_router
+from .recovery_api import router as recovery_router
 from .research_api import router as research_router
 from .scheduler import start_scheduler
 from .services.coordinator import PipelineBusyError, PipelineCoordinator
@@ -85,11 +90,25 @@ def create_app(
         title=settings.app_name if settings else "金融新闻影响分析平台",
         version=__version__, lifespan=lifespan,
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_response(
+        _request: Request, exc: RequestValidationError,
+    ) -> JSONResponse:
+        # Raw non-finite JSON numbers cannot be echoed in a JSON response.
+        return JSONResponse(status_code=422, content={"detail": [
+            {key: error[key] for key in ("type", "loc", "msg")}
+            for error in exc.errors()
+        ]})
+
     app.state.templates = Jinja2Templates(directory=str(PACKAGE_DIR / "templates"))
     app.mount("/static", StaticFiles(directory=str(PACKAGE_DIR / "static")), name="static")
     app.include_router(api_router)
     app.include_router(web_router)
     app.include_router(research_router)
+    app.include_router(company_research_router)
+    app.include_router(earnings_router)
+    app.include_router(recovery_router)
     app.include_router(holdings_router)
     app.include_router(daily_bars_router)
     return app

@@ -35,8 +35,10 @@ NEW_COLUMNS = {
     },
     "event_security_impacts": {"evidence_version", "research_inputs", "evidence_rule_version"},
     "ingestion_runs": {"phase", "summary"},
-    "research_action_tasks": {"revision", "review_due_manual"},
-    "x_research_claims": {"revision"},
+    "research_action_tasks": {"revision", "review_due_manual", "review_anchor_at",
+                              "review_deadline_status", "review_deadline_note"},
+    "x_research_claims": {"revision", "review_due_manual", "review_deadline_status",
+                          "review_deadline_note"},
     "daily_bar_sync_states": {"source_version"},
 }
 NEW_TABLES = {"daily_bar_revisions", "action_validation_states", "signal_evaluation_audits"}
@@ -107,7 +109,8 @@ def _seed_business_rows(engine: Engine, *, with_new_columns: bool) -> None:
                 **({"revision": 4, "review_due_manual": True} if with_new_columns else {}))
         _insert(connection, "x_research_claims", id=1, claim_key="preserved-claim", author="author",
                 claim_text="保留主张", post_url="https://example.com/post", status="refuted",
-                note="已核实反证", **({"revision": 6} if with_new_columns else {}))
+                note="已核实反证", review_due_at=STAMP,
+                **({"revision": 6} if with_new_columns else {}))
         _insert(connection, "daily_bar_sync_states", security_id=1, status="success",
                 source="yfinance", currency="USD",
                 **({"source_version": "existing-version"} if with_new_columns else {}))
@@ -182,8 +185,8 @@ def test_reliability_upgrade_preserves_business_data_and_matches_current_metadat
         _assert_old_values_unchanged(engine, before)
         inspector = inspect(engine)
         assert set(inspector.get_table_names()) - {"alembic_version"} == set(Base.metadata.tables)
-        for name, table in Base.metadata.tables.items():
-            assert set(table.columns.keys()) == {
+        for name, metadata_table in Base.metadata.tables.items():
+            assert set(metadata_table.columns.keys()) == {
                 column["name"] for column in inspector.get_columns(name)
             }
         with engine.connect() as connection:
@@ -224,13 +227,13 @@ def test_reliability_upgrade_preserves_business_data_and_matches_current_metadat
                 impact_table.c.research_inputs
             )) == ({"saved": "original input"} if columns_already_exist else {})
         with engine.begin() as connection:
-            columns = [column["name"] for column in inspect(connection).get_columns(
+            retained_columns = [column["name"] for column in inspect(connection).get_columns(
                 "research_action_tasks"
             ) if column["name"] not in {"review_due_manual", "revision"}]
-            names = ", ".join(f'"{name}"' for name in columns)
+            names = ", ".join(f'"{name}"' for name in retained_columns)
             expressions = ", ".join(
                 "2" if name == "id" else "'new-task'" if name == "task_key" else f'"{name}"'
-                for name in columns
+                for name in retained_columns
             )
             connection.execute(text(
                 f"INSERT INTO research_action_tasks ({names}) SELECT {expressions} "

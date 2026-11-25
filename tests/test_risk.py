@@ -188,19 +188,19 @@ def test_defaults_are_available_without_writing_profiles_or_inventing_facts(
     assert session.scalar(select(func.count(SecurityRiskProfile.id))) == 0
 
 
-def test_default_stop_follows_prices_but_saved_values_and_zero_costs_are_preserved(
+def test_quotes_do_not_create_a_stop_and_saved_values_and_zero_costs_are_preserved(
     session: Session, settings: Settings,
 ) -> None:
     security = apple(session)
     provider = FixtureProvider({"AAPL": market_frame()})
     market = MarketResearchService(settings, provider)
     market.refresh(session, [security.id], now=NOW)
-    assert get_risk_inputs(session, security.id, now=NOW)["security"]["stop_price"] == 90
+    assert get_risk_inputs(session, security.id, now=NOW)["security"]["stop_price"] is None
     save_security_risk(session, security.id, {"max_weight": 0.35, "fee_bps": 0})
     provider.frames["AAPL"] = market_frame(price=200)
     market.refresh(session, [security.id], now=NOW)
     values = get_risk_inputs(session, security.id, now=NOW)["security"]
-    assert (values["stop_price"], values["max_weight"], values["fee_bps"]) == (180, 0.35, 0)
+    assert (values["stop_price"], values["max_weight"], values["fee_bps"]) == (None, 0.35, 0)
     save_security_risk(session, security.id, {"stop_price": 120, "benchmark_symbol": "XLY"})
     provider.frames["AAPL"] = market_frame(price=250)
     market.refresh(session, [security.id], now=NOW)
@@ -209,6 +209,39 @@ def test_default_stop_follows_prices_but_saved_values_and_zero_costs_are_preserv
     assert result["field_sources"]["stop_price"]["kind"] == "manual"
     assert result["security"]["benchmark_symbol"] == "XLY"
     assert result["security"]["benchmark_label"] == "自选行业基准"
+
+
+@pytest.mark.parametrize("stop", [None, 90])
+def test_falling_quote_separates_stress_scenario_from_saved_exit_boundary(
+    session: Session, settings: Settings, stop: int | None,
+) -> None:
+    security_id = configure_risk(session, settings, stop_price=stop,
+        current_quantity=150, current_weight=0.15, average_cost=80, sector_current_weight=0.3)
+    provider = FixtureProvider({"AAPL": market_frame()})
+    market = MarketResearchService(settings, provider)
+    for price, scenario_price in ((100, 90), (80, 72)):
+        provider.frames["AAPL"] = market_frame(price=price)
+        market.refresh(session, [security_id], now=NOW)
+        save_security_risk(session, security_id, {"current_weight": 150 * price / 100_000})
+        result = build_risk_plan(session, security_id, now=NOW)
+        assert result["inputs"]["security"]["stop_price"] == stop
+        stress = result["stress_test"]
+        assert stress["status"] == "ready"
+        assert stress["scenario_price"] == scenario_price
+        assert stress["estimated_loss"] == pytest.approx(150 * price * 0.1)
+        assert stress["loss_pct_of_portfolio"] == pytest.approx(150 * price * 0.1 / 100_000)
+        assert stress["is_exit_trigger"] is False
+        stop_alerts = [alert for alert in result["position_review"]["alerts"]
+                       if alert["code"] == "stop"]
+        assert bool(stop_alerts) is (stop is not None and price <= stop)
+        if stop is None:
+            assert result["position_review"]["loss_to_stop_pct"] is None
+            assert not result["position_review"]["alerts"]
+            assert result["max_buy_quantity"] is result["required_reduce_quantity"] is None
+            assert any("真实失效价" in gap for gap in result["position_review"]["blockers"])
+        elif price == 80:
+            assert result["status"] == "stop_triggered"
+            assert result["required_reduce_quantity"] == 150
 
 
 @pytest.mark.parametrize("market,symbol,expected", [
@@ -295,6 +328,7 @@ def test_missing_cash_does_not_hide_stop_but_stale_quote_cannot_trigger_it(
     stale = build_risk_plan(session, security_id, now=datetime(2026, 9, 22, 22, tzinfo=UTC))
     assert stale["position_review"]["alerts"] == []
     assert stale["position_review"]["quote_usable"] is False
+    assert stale["stress_test"]["status"] == "unavailable"
     assert stale["required_reduce_quantity"] is None
 
 

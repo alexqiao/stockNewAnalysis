@@ -82,6 +82,9 @@ class FakeFundamentalProvider:
             revenue=1_000,
             net_income=100,
             source=self.name,
+            reporting_currency="USD", quote_currency="USD", amount_unit="units",
+            net_income_basis="common_stockholders", share_count_type="current_outstanding",
+            share_count_unit="ordinary", quote_share_unit="ordinary",
         )
 
 
@@ -327,6 +330,8 @@ def test_dashboard_opportunities_apply_cross_market_quota_by_primary_market() ->
 
 
 def test_related_stocks_include_both_directions_and_exclude_research_assets() -> None:
+    from trade_news_analysis.services.scoring import SCORE_WEIGHTS, scoring_inputs
+
     def security(identifier: int, symbol: str, research_asset: bool = False) -> Security:
         return Security(
             id=identifier,
@@ -346,6 +351,7 @@ def test_related_stocks_include_both_directions_and_exclude_research_assets() ->
         direction: str,
         score: float,
     ) -> EventSecurityImpact:
+        dimensions = {name: score / 20 for name in SCORE_WEIGHTS}
         return EventSecurityImpact(
             event_id=event_id,
             security_id=item.id,
@@ -353,6 +359,8 @@ def test_related_stocks_include_both_directions_and_exclude_research_assets() ->
             status="complete",
             is_current=True,
             opportunity_score=score,
+            **dimensions, risk_penalty=0,
+            research_inputs={"scoring": scoring_inputs(dimensions, 0)},
             impacts={
                 "5": {
                     "direction": direction,
@@ -380,6 +388,14 @@ def test_related_stocks_include_both_directions_and_exclude_research_assets() ->
         (item["relevance"] for item in rows), reverse=True
     )
     assert api_module._related_stock_rows([impacts[-1]], 5) == []
+    assert rows[0]["score"] == pytest.approx(99 * 0.8 * 0.8)
+    baseline = api_module._related_stock_rows([impacts[0]], 5)[0]
+    corroboration = impact(stocks[0], 100, "bullish", 20)
+    after = api_module._related_stock_rows([impacts[0], corroboration, corroboration], 5)[0]
+    assert (after["score"], after["confidence"]) == (baseline["score"], baseline["confidence"])
+    corroboration.research_inputs = {}
+    blocked = api_module._related_stock_rows([impacts[0], corroboration], 5)[0]
+    assert blocked["scoring_status"] == "blocked" and blocked["score"] == 0
 
 
 def test_api_end_to_end(session_factory: SessionFactory, settings: Settings) -> None:
@@ -446,7 +462,7 @@ def test_api_end_to_end(session_factory: SessionFactory, settings: Settings) -> 
 
         dashboard = client.get("/")
         assert dashboard.status_code == 200
-        assert "从事件发现趋势" in dashboard.text
+        assert "跟踪经营变化，持续复核持仓理由" in dashboard.text
         assert "Apple Inc." in dashboard.text
         assert "新闻与估值数据不足" in dashboard.text
         assert "宏观背景" in dashboard.text
@@ -616,8 +632,13 @@ def test_watchlist_accepts_ids_and_manual_cross_market_input(
 
 
 def test_pe_analysis_refresh_save_persistence_and_watchlist_access(
-    session_factory: SessionFactory, settings: Settings
+    session_factory: SessionFactory, settings: Settings, monkeypatch: MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("trade_news_analysis.services.pe_analysis.utc_now",
+                        lambda: datetime(2025, 1, 1, tzinfo=UTC))
+    original_response = api_module.analysis_response
+    monkeypatch.setattr(api_module, "analysis_response", lambda security, profile, **kwargs:
+                        original_response(security, profile, now=datetime(2025, 1, 1, tzinfo=UTC)))
     coordinator = PipelineCoordinator(
         session_factory,
         settings,
@@ -666,7 +687,8 @@ def test_pe_analysis_refresh_save_persistence_and_watchlist_access(
         assert saved.status_code == 200
         assert saved.json()["status"] == "ready"
         assert saved.json()["effective_inputs"]["price"]["provenance"] == "manual"
-        assert saved.json()["forecast"][0]["cagr_low"] is not None
+        assert saved.json()["forecast"][0]["cagr_low"] is None
+        assert saved.json()["forecast"][0]["time_basis"] == "missing_target_date"
         assert saved.json()["forecast"][0]["price_change_low"] is not None
         assert saved.json()["valuation"]["year"] == 2025
         assert "隐含 PE" in saved.json()["valuation"]["reason"]
@@ -699,6 +721,10 @@ def test_pe_analysis_refresh_save_persistence_and_watchlist_access(
         assert "相对当前价" in page.text
         assert 'data-assumption="revenue_growth"' in page.text
         assert 'class="pe-col-growth"' in page.text
+        assert "缺少目标日期" in page.text
+        watchlist_page = client.get("/watchlist")
+        assert watchlist_page.status_code == 200
+        assert "CAGR：缺少目标日期" in watchlist_page.text
 
         assert client.put(
             "/api/v1/watchlist",

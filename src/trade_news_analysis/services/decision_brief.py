@@ -19,6 +19,7 @@ def _whole(value: Any, limit: int, fallback: str) -> str:
 def build_decision_brief(
     execution: Mapping[str, Any], risk: Mapping[str, Any], *,
     holding_status: str, candidate: str, lead: Mapping[str, Any] | None, horizon: int,
+    research: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     inputs = risk.get("inputs") or {}
     values = inputs.get("security") or {}
@@ -38,6 +39,22 @@ def build_decision_brief(
         "negative": "出现负向事件候选；优先核对原文和持仓风险。",
         "observe": "当前新闻未达到明确方向门槛，缺少新增仓位依据。",
     }[candidate]
+    research_label = _whole((research or {}).get("label"), 40, {
+        "positive": "正向事件候选", "negative": "负向事件候选", "observe": "研究信号不足",
+    }[candidate])
+    research_summary = _whole((research or {}).get("summary"), 90, reason)
+    if research:
+        reason = research_label + ("；首次披露依据尚待核实。"
+                                  if research.get("status") == "verification_pending"
+                                  else "；执行条件仍需独立核对。")
+    groups = execution.get("blocker_groups") or {}
+    group_labels = {"evidence": "证据", "market": "行情", "account": "账户", "risk": "风险"}
+    blocked_categories = [label for key, label in group_labels.items() if groups.get(key)]
+    execution_summary = (
+        "执行输入齐备，可核对实时报价后人工评估。" if execution.get("ready") else
+        "执行前需处理：" + "、".join(blocked_categories) + "条件。" if blocked_categories else
+        "执行条件尚未齐备，需核对完整依据。"
+    )
     next_step = evidence_step
     change = ("一手证据形成正向候选，且资金、报价和风险条件齐备后，再评估新增仓位。"
               if candidate != "negative" else "负面事实被澄清或经营假设变化时，重评方向。")
@@ -53,6 +70,9 @@ def build_decision_brief(
     elif review.get("status") == "unavailable":
         reason = _whole("；".join(review.get("blockers") or []), 90,
                         "持仓数据尚不可用于当前判断；展开查看缺口。")
+        if research and candidate != "observe":
+            prefix = research_label + "；"
+            reason = prefix + _whole(reason, 90 - len(prefix), "持仓资料尚不可用于执行判断。")
         next_step = ("在自选页同步真实持仓，成功后重新评估仓位。"
                      if (inputs.get("holdings_source") or {}).get("active") else
                      "在研究工作台核对实际股数与持仓比例。")
@@ -61,6 +81,8 @@ def build_decision_brief(
             else "research"
     elif holding_status == "unknown":
         reason = "持仓状态未确认，无法区分建仓与持仓调整。"
+        if research and candidate != "observe":
+            reason = research_label + "；" + reason
         next_step = "在自选页同步持仓，或填写当前是否持仓。"
         change = "持仓状态确认后，重新生成对应行动。"
         destination = "holdings"
@@ -92,8 +114,16 @@ def build_decision_brief(
         blockers = execution.get("blockers") or []
         if blockers and candidate != "observe":
             reason += " " + _whole(blockers[0], 55, "尚有执行条件未满足，展开核对。")
-        if lead and not lead.get("fact_time_verified"):
+        if groups.get("evidence") and candidate != "observe":
+            next_step = _whole(f"先核实研究依据：{groups['evidence'][0]}", 90,
+                               "打开研究依据，先核对当前事件的首次披露资料。")
+            destination = "event" if reference and reference.get("id") else "research"
+        elif lead and not lead.get("fact_time_verified"):
             next_step = "打开关联事件，先确认原公告首次披露日期，再核对其中的首项证据。"
+        elif groups.get("market") and candidate != "observe":
+            next_step = _whole(f"先补齐行情条件：{groups['market'][0]}", 90,
+                               "打开研究工作台，刷新并核对可用于执行的行情。")
+            destination = "research"
         elif candidate != "observe" and risk.get("blockers"):
             next_step = _whole(f"先解决数量测算缺口：{risk['blockers'][0]}", 90,
                                "打开风险测算，先处理列出的第一项数据缺口。")
@@ -109,7 +139,21 @@ def build_decision_brief(
 
     quantity = ("股数待测算" if risk.get("status") not in {"ready", "stop_triggered"}
                 else "股数上限见测算；下单前核对报价")
+    operations = risk.get("operation_readiness") or {}
+    reduce_ready = (operations.get("reduce") or {}).get("ready") is True
+    buy_ready = (operations.get("buy") or {}).get("ready") is True
+    reduction = number(risk.get("required_reduce_quantity"))
+    reduction_now = number(risk.get("max_reduce_quantity_now"))
+    if holding_status == "long" and reduce_ready and not buy_ready:
+        execution_summary = "减仓测算资料齐备；新增仓位测算仍有缺口，详见数量测算。"
+        if reduction is not None and reduction_now is not None:
+            quantity = (f"按当前风险上限需减仓 {reduction:g} 股，本次最多 {reduction_now:g} 股；"
+                        "下单前核对报价。" if reduction > 0 else
+                        "按当前风险上限无需减仓；新增仓位数量仍待补齐资料。")
     result = {
+        "research_label": research_label,
+        "research_summary": research_summary,
+        "execution_summary": execution_summary,
         "action": _whole(execution.get("next_action"), 40, "先核对当前行动条件"),
         "reason": _whole(reason, 90, "当前资料存在待核对条件，完整依据见展开详情。"),
         "next_step": _whole(next_step, 90, "打开完整核验步骤，先处理排序第一的待办。"),

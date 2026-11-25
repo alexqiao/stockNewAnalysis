@@ -11,13 +11,13 @@ from sqlalchemy.orm.exc import StaleDataError
 from trade_news_analysis.db import SessionFactory
 from trade_news_analysis.models import Article, Event, EventArticle, EventSecurityImpact
 from trade_news_analysis.services.research_workflow import (
-    _business_deadline,
     claim_page,
     list_claims,
     sync_action_tasks,
     sync_x_claims,
     update_task,
 )
+from trade_news_analysis.services.review_deadlines import exchange_deadline
 from trade_news_analysis.workflow_models import ActionTask, ActionTaskHistory, XClaim, XClaimHistory
 
 from . import test_research_api as api_fixtures
@@ -138,7 +138,9 @@ def test_claim_page_bounds_history_and_keeps_pagination_stable(session: Session)
 def test_review_deadline_uses_exchange_holidays_and_half_day(
     market: str, start: datetime, expected: datetime,
 ) -> None:
-    assert _business_deadline(start, 1, market) == expected
+    deadline = exchange_deadline(start, 1, market)
+    assert deadline.status == "ready"
+    assert deadline.due_at == expected
 
 
 def test_manual_task_deadline_survives_source_revisions(session: Session) -> None:

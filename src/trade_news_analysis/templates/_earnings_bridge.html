@@ -1,0 +1,55 @@
+{% macro earnings_result(state) %}
+<p><strong>{{ {'complete': '输入完整的情景', 'partial': '部分可测算', 'incomplete': '输入待补充', 'stale': '依据变化，需复核'}.get(state.status, state.status) }}</strong> · {{ state.scenario.financial_period or '财务期间未知' }} · {{ state.currency or '币种未知' }}</p>
+{% for key, label in [('revenue', '期间收入贡献'), ('net_profit', '归母净利润贡献'), ('eps', '每股收益贡献'), ('incremental_revenue', '新增收入'), ('incremental_net_profit', '新增归母净利润'), ('incremental_eps', '新增 EPS')] %}
+<p>{{ label }}：{% if state.outputs[key] is not none %}{{ '%.6g'|format(state.outputs[key][0]) }} 至 {{ '%.6g'|format(state.outputs[key][1]) }} {{ state.currency }}{{ '/股' if 'eps' in key else '' }}{% else %}未知{% endif %}</p>
+{% endfor %}
+{% if state.blockers %}<ul>{% for item in state.blockers %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+{% if state.assumptions %}<p class="muted">含人工假设：{{ state.assumptions|join('、') }}</p>{% endif %}
+{% endmacro %}
+
+{% macro earnings_panel(event) %}
+<section class="analysis-panel" id="event-earnings">
+  <h2>订单 → 收入／利润／EPS</h2>
+  <p>将订单拆成可追溯的区间情景。合同金额不等于本期收入，订单贡献不等于新增业绩；只有补充既有基线与新增比例，才计算新增贡献。</p>
+  {% for state in event.earnings_scenarios %}
+  <article class="candidate-card" id="event-earnings-{{ state.security_id }}" data-earnings-card>
+    <h3>{{ state.name }} · {{ state.symbol }}</h3>
+    {% if not state.current_association %}<p class="notice">该证券来自历史分析，已退出此事件的当前关联；以下情景仅供研究回查。</p>{% endif %}
+    <p class="muted">{{ state.scope_note }}</p>
+    <div data-earnings-result>{{ earnings_result(state) }}</div>
+    <details><summary>填写或复核测算输入</summary>
+      <form data-earnings-form data-endpoint="/api/v1/research/events/{{ state.event_id }}/earnings/{{ state.security_id }}">
+        <input type="hidden" name="expected_revision" value="{{ state.revision }}">
+        <input type="hidden" name="expected_evidence_version" value="{{ state.evidence_version }}">
+        <input type="hidden" name="expected_input_fingerprint" value="{{ state.input_fingerprint }}">
+        <div class="pe-input-grid">
+          <label>确认收入的财务期间<input name="financial_period" maxlength="80" value="{{ state.scenario.financial_period }}" placeholder="例如 2027 财年，需自行核对起止日"></label>
+          <label>期间起始日<input type="date" name="period_start" value="{{ state.scenario.period_start or '' }}"></label>
+          <label>期间截止日<input type="date" name="period_end" value="{{ state.scenario.period_end or '' }}"></label>
+          <label>合同币种<input name="contract_currency" maxlength="3" pattern="[A-Z]{3}" value="{{ state.scenario.contract_currency }}" placeholder="USD / CNY / HKD"></label>
+          <label>财报币种<input name="reporting_currency" maxlength="3" pattern="[A-Z]{3}" value="{{ state.scenario.reporting_currency }}" placeholder="金额与 EPS 所用币种"></label>
+        </div>
+        <label>期间依据或假设<textarea name="period_note" maxlength="1000">{{ state.scenario.period_note }}</textarea></label>
+        {% for key, label in event.earnings_input_labels.items() %}
+        {% set value = state.scenario[key] %}
+        <fieldset data-earnings-input="{{ key }}"><legend>{{ label }}</legend>
+          <div class="pe-input-grid">
+            <label>依据类型<select name="{{ key }}.basis"><option value="unknown"{% if value.basis == 'unknown' %} selected{% endif %}>未知</option><option value="reported"{% if value.basis == 'reported' %} selected{% endif %}>已披露（人工核对）</option><option value="assumed"{% if value.basis == 'assumed' %} selected{% endif %}>情景假设</option></select></label>
+            <label>下限<input type="number" step="any" name="{{ key }}.low" value="{{ value.low if value.low is not none else '' }}"></label>
+            <label>上限<input type="number" step="any" name="{{ key }}.high" value="{{ value.high if value.high is not none else '' }}"></label>
+          </div>
+          <label>原始来源（HTTPS）<input type="url" pattern="https://.*" name="{{ key }}.source_url" maxlength="2048" value="{{ value.source_url }}"></label>
+          <label>对应原文<textarea name="{{ key }}.source_quote" maxlength="4000" rows="2">{{ value.source_quote }}</textarea></label>
+          <label>依据／假设说明<textarea name="{{ key }}.note" maxlength="3000" rows="2" placeholder="新增比例需说明与什么收入基线比较；已披露数值需解释原文如何支持区间。">{{ value.note }}</textarea></label>
+        </fieldset>
+        {% endfor %}
+        <label><input type="checkbox" required>我已核对币种、金额单位、股数单位、财务期间与上述假设</label>
+        <button class="secondary" type="submit">保存情景与研究快照</button><p role="status" aria-live="polite"></p>
+      </form>
+    </details>
+    <details><summary>测算公式与适用范围</summary><ul>{% for formula in state.formulas %}<li>{{ formula }}</li>{% endfor %}</ul><p>区间按各输入端点组合取上下界，不代表概率区间；输入之间的相关性未建模。净利率含税及归属因素，允许出现亏损。</p></details>
+    <details><summary>历史修订（最近 20 次）</summary><div data-earnings-history>{% for item in state.history %}<details><summary>#{{ item.revision }} · {{ item.recorded_at }}</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ item|tojson(indent=2) }}</pre></details>{% else %}<p>尚未保存情景。</p>{% endfor %}</div></details>
+  </article>
+  {% else %}<p class="muted">尚无已匹配的关联证券，完成事件分析后可为对应公司建立订单情景。</p>{% endfor %}
+</section>
+{% endmacro %}

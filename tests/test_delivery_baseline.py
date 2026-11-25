@@ -266,7 +266,7 @@ def test_pipeline_remains_running_until_last_stage_and_retains_failure_phase(
             raise TimeoutError("synthetic")
         return 0
 
-    analyzer.analyze_pending.side_effect = lambda _session: stage("analysis")
+    analyzer.analyze_pending.side_effect = lambda _session, **_callbacks: stage("analysis")
     evaluator.evaluate.side_effect = lambda _session: stage("evaluation")
     try:
         if fail_stage:

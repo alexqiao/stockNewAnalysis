@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 import pytest
 from sqlalchemy import func, select
@@ -187,6 +188,43 @@ def test_ingestion_clusters_duplicate_reports_into_one_event(
         assert run is not None
         assert run.articles_seen == 3
         assert run.articles_new == 0
+
+
+def test_english_reports_cluster_only_inside_the_publication_window(
+    session_factory: SessionFactory, settings: Settings,
+) -> None:
+    service = IngestionService(session_factory, settings)
+    at = datetime(2026, 8, 20, 12, tzinfo=UTC)
+    first = NormalizedArticle("Wire", "Apple expands AI service", "Report", "", at)
+    other = replace(first, source="Daily", title="Apple expands AI services!")
+    later = replace(first, published_at=at + timedelta(days=31))
+    with session_factory() as session:
+        _, first_id = service._persist_article(session, first)
+        service._persist_article(session, other)
+        assert service._persist_article(session, first) == (False, None)
+        _, later_id = service._persist_article(session, later)
+        assert later_id is not None and later_id != first_id
+        assert session.scalar(select(func.count()).select_from(Event)) == 2
+        assert session.scalar(select(func.count()).select_from(Article)) == 3
+
+
+def test_legacy_chinese_fingerprint_requires_matching_original_evidence(
+    session_factory: SessionFactory, settings: Settings,
+) -> None:
+    service = IngestionService(session_factory, settings)
+    at = datetime(2026, 8, 20, 12, tzinfo=UTC)
+    first = NormalizedArticle("Wire", "宁德时代宣布扩建工厂", "原文", "", at)
+    with session_factory() as session:
+        _, event_id = service._persist_article(session, first)
+        saved = session.scalars(select(Article)).one()
+        saved.fingerprint = sha256(b"fallback:wire::2026-08-20").hexdigest()
+        session.commit()
+        other = replace(first, title="工商银行下调利率")
+        created, other_id = service._persist_article(session, other)
+        assert created and other_id != event_id
+        assert service._persist_article(session, first) == (False, None)
+        assert saved.title == first.title and saved.fingerprint == first.fingerprint
+        assert session.scalar(select(func.count()).select_from(Article)) == 2
 
 
 @pytest.mark.parametrize("status", ["complete", "partial", "error", "unavailable", "pending"])

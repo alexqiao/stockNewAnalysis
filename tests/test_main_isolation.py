@@ -17,9 +17,11 @@ from trade_news_analysis.config import Settings
 from trade_news_analysis.db import SessionFactory
 from trade_news_analysis.holding_models import HoldingSyncRun
 from trade_news_analysis.main import create_app
-from trade_news_analysis.models import Event, IngestionRun
+from trade_news_analysis.models import IngestionRun
 from trade_news_analysis.services.analysis import EventAnalyzer
-from trade_news_analysis.services.coordinator import PipelineBusyError, PipelineCoordinator
+from trade_news_analysis.services.coordinator import PipelineCoordinator
+
+from .test_analysis import add_pending_event
 
 
 def test_import_and_factory_do_not_read_settings_or_create_database(tmp_path: Path) -> None:
@@ -98,20 +100,19 @@ def test_lifespan_cleans_up_when_startup_fails(
 @pytest.mark.parametrize("status,attempts,delay,due", [
     ("error", 1, -1, True), ("partial", 2, -1, True),
     ("error", 3, -1, False), ("error", 1, 60, False),
-    ("complete", 1, -1, False), ("pending", 0, -1, False),
+    ("complete", 1, -1, False), ("pending", 0, -1, True),
 ])
 def test_retry_worker_only_queues_due_unfinished_analysis(
     settings: Settings, session_factory: SessionFactory,
     status: str, attempts: int, delay: int, due: bool,
 ) -> None:
     with session_factory() as session:
-        session.add(Event(
-            event_key="due-analysis", title="Synthetic event", status=status,
-            analysis_attempts=attempts,
-            analysis_next_retry_at=datetime.now(UTC) + timedelta(minutes=delay),
-        ))
+        event = add_pending_event(session)
+        event.status = status
+        event.analysis_attempts = attempts
+        event.analysis_next_retry_at = datetime.now(UTC) + timedelta(minutes=delay)
         session.commit()
-    analyzer = Mock(spec=EventAnalyzer)
+    analyzer = Mock(spec=EventAnalyzer, _completion=Mock())
     analyzer.analyze_pending.return_value = 0
     coordinator = PipelineCoordinator(session_factory, settings, analyzer=analyzer)
     try:
@@ -127,32 +128,77 @@ def test_retry_worker_only_queues_due_unfinished_analysis(
         coordinator.shutdown()
 
 
+def test_retry_worker_queues_stale_analysis_when_model_is_configured(
+    settings: Settings, session_factory: SessionFactory,
+) -> None:
+    from pydantic import SecretStr
+
+    configured = settings.model_copy(update={"llm_api_key": SecretStr("test-key")})
+    with session_factory() as session:
+        event = add_pending_event(session)
+        event.status = "stale"
+        event.analysis_attempts = 3
+        event.analysis_stale = True
+        session.commit()
+    analyzer = Mock(spec=EventAnalyzer)
+    analyzer.analyze_pending.return_value = 0
+    coordinator = PipelineCoordinator(session_factory, configured, analyzer=analyzer)
+    try:
+        future = coordinator.submit_analysis_retry()
+        assert future is not None
+        assert future.result(timeout=5) == 0
+        analyzer.analyze_pending.assert_called_once()
+    finally:
+        coordinator.shutdown()
+
+
+def test_stale_error_does_not_bypass_retry_backoff_or_attempt_limit(
+    settings: Settings, session_factory: SessionFactory,
+) -> None:
+    from pydantic import SecretStr
+
+    configured = settings.model_copy(update={"llm_api_key": SecretStr("test-key")})
+    with session_factory() as session:
+        event = add_pending_event(session)
+        event.status = "error"
+        event.analysis_attempts = 3
+        event.analysis_stale = True
+        event.analysis_next_retry_at = datetime.now(UTC) + timedelta(minutes=10)
+        session.commit()
+    analyzer = Mock(spec=EventAnalyzer)
+    coordinator = PipelineCoordinator(session_factory, configured, analyzer=analyzer)
+    try:
+        assert coordinator.submit_analysis_retry() is None
+        analyzer.analyze_pending.assert_not_called()
+    finally:
+        coordinator.shutdown()
+
+
 def test_busy_retry_worker_is_not_enqueued_twice(
     settings: Settings, session_factory: SessionFactory,
 ) -> None:
     with session_factory() as session:
-        session.add(Event(
-            event_key="busy-analysis", title="Synthetic event", status="error",
-            analysis_attempts=1,
-            analysis_next_retry_at=datetime.now(UTC) - timedelta(minutes=1),
-        ))
+        event = add_pending_event(session)
+        event.status = "error"
+        event.analysis_attempts = 1
+        event.analysis_next_retry_at = datetime.now(UTC) - timedelta(minutes=1)
         session.commit()
     started, release = ThreadEvent(), ThreadEvent()
 
-    def block(_session: object) -> int:
+    def block(_session: object, **_callbacks: object) -> int:
         started.set()
         assert release.wait(timeout=5)
         return 0
 
-    analyzer = Mock(spec=EventAnalyzer)
+    analyzer = Mock(spec=EventAnalyzer, _completion=Mock())
     analyzer.analyze_pending.side_effect = block
     coordinator = PipelineCoordinator(session_factory, settings, analyzer=analyzer)
     try:
         future = coordinator.submit_analysis_retry()
         assert future is not None
         assert started.wait(timeout=5)
-        with pytest.raises(PipelineBusyError):
-            coordinator.submit_analysis_retry()
+        assert coordinator.submit_analysis_retry() is future
+        analyzer.analyze_pending.assert_called_once()
         release.set()
         assert future.result(timeout=5) == 0
     finally:

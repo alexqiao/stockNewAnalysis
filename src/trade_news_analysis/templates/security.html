@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_decision.html" import decision, social_context %}
+{% from "_company_research.html" import company_panel %}
 {% block title %}{{ security.name }} · 股票事件研究{% endblock %}
 {% block content %}
 <section class="page-heading">
@@ -10,7 +11,8 @@
   <p class="muted">资料完整度 {{ "%.0f"|format(security.data_quality * 100) }}%{% if security.data_gaps %} · 待补：{{ security.data_gaps|join("、") }}{% endif %}</p>
   </details>
 </section>
-{% if security.reanalysis_events %}<details class="notice" open><summary>部分事件资料已变化，等待重新分析</summary><ul>{% for item in security.reanalysis_events %}<li><a href="/events/{{ item.id }}">{{ item.title }}</a> · {{ item.reason }}</li>{% endfor %}</ul><a href="/research?security_id={{ security.id }}#facts">补充原文与核验依据 →</a></details>{% endif %}
+{{ company_panel(security.company_research, security.id, editable=security.watchlisted) }}
+{% if security.reanalysis_events %}<details class="notice"><summary>事件重评状态（仅最近 7 天报道）</summary><ul>{% for item in security.reanalysis_events %}<li><a href="/events/{{ item.id }}">{{ item.title }}</a> · {{ item.reason }} · {{ item.status_label }}{% if item.analysis_refresh.published_at %}（最近可用报道：{{ item.analysis_refresh.published_at }}）{% endif %}</li>{% endfor %}</ul><a href="/research?security_id={{ security.id }}#facts">补充原文与核验依据 →</a></details>{% endif %}
 {% if security.market in ["US", "HK"] %}
 <section class="analysis-panel daily-bars-panel" id="daily-bars" data-security-id="{{ security.id }}" aria-labelledby="daily-bars-title">
   <div class="panel-heading">
@@ -82,9 +84,9 @@
 </section>
 {% endif %}
 <section class="analysis-panel" id="decision">
-  <div class="panel-heading"><h2>{{ horizon }} 日行动判断</h2><a href="/watchlist">更新持仓</a></div>
+  <div class="panel-heading"><h2>短期事件与执行条件 · {{ horizon }} 日</h2><a href="/watchlist">更新持仓</a></div>
   {{ decision(security.judgment, security.id, security.signal, security.pe_analysis) }}
-  {% if security.invalidated_horizons %}<p class="notice">{{ security.invalidated_horizons|join('、') }} 日原信号包含已撤销证据，已暂停使用，请重新分析。</p>{% endif %}
+  {% if security.invalidated_horizons %}<p class="notice">{{ security.invalidated_horizons|join('、') }} 日原信号包含已撤销证据，已暂停使用，等待当前有效证据形成新判断。</p>{% endif %}
 </section>
 <div class="horizon-grid">
 {% for horizon in [1, 5, 20] %}{% set signal = security.signals[horizon|string] %}
@@ -121,17 +123,19 @@
     <div class="pe-source-grid">
       <div><span>自动数据状态</span><strong>{{ pe_analysis.source.status }}</strong></div>
       <div><span>基准财年</span><strong>{{ pe_analysis.effective_inputs.fiscal_year.value or "—" }}</strong></div>
-      <div><span>当前价</span><strong>{% if pe_analysis.effective_inputs.price.value is not none %}{{ "%.2f"|format(pe_analysis.effective_inputs.price.value) }} {{ security.currency }}{% else %}—{% endif %}</strong></div>
+      <div><span>当前价</span><strong>{% if pe_analysis.effective_inputs.price.value is not none %}{{ "%.2f"|format(pe_analysis.effective_inputs.price.value) }} {{ pe_analysis.valuation_basis.quote_currency or '报价币种未知' }}{% else %}—{% endif %}</strong></div>
       <div><span>市值（仅展示）</span><strong>{% if pe_analysis.source_data.market_cap is not none %}{{ "%.2f"|format(pe_analysis.source_data.market_cap / 1000000000) }} B{% else %}—{% endif %}</strong></div>
-      <div><span>总股本</span><strong>{% if pe_analysis.effective_inputs.shares_outstanding.value is not none %}{{ "{:,.0f}".format(pe_analysis.effective_inputs.shares_outstanding.value) }}{% else %}—{% endif %}</strong></div>
+      {% set share_labels = {'current_outstanding':'当前发行在外股数', 'weighted_average_diluted':'历史稀释加权平均股数', 'weighted_average_basic':'历史基本加权平均股数'} %}
+      <div><span>{{ share_labels.get(pe_analysis.valuation_basis.share_count_type, '股数口径未知') }}</span><strong>{% if pe_analysis.effective_inputs.shares_outstanding.value is not none %}{{ "{:,.0f}".format(pe_analysis.effective_inputs.shares_outstanding.value) }}{% else %}—{% endif %}</strong></div>
       <div><span>最近刷新</span><strong>{{ pe_analysis.source.fetched_at or "尚未刷新" }}</strong></div>
     </div>
+    <p class="muted" data-valuation-price-source>估值比较价来自 {{ pe_analysis.summary.price_source or '未知来源' }} · {{ pe_analysis.summary.price_as_of or '时点未知' }}。{% if pe_analysis.summary.price_provenance == 'market' %}已使用有效的当前行情；原财务数据中的价格仍保留在历史来源中。{% endif %}</p>
     <div class="valuation-verdict {{ pe_analysis.valuation.status }}">
       <div class="valuation-verdict-heading">
         <span>当前估值判断{% if pe_analysis.valuation.year %} · 基于 {{ pe_analysis.valuation.year }} 年预测{% endif %}</span>
         <strong>{{ pe_analysis.valuation.label }}</strong>
       </div>
-      {% if pe_analysis.valuation.status != "unavailable" %}
+      {% if pe_analysis.valuation.current_implied_pe is not none %}
       <div class="valuation-metrics">
         <div><span>当前价</span><strong>{{ "%.2f"|format(pe_analysis.valuation.current_price) }} {{ security.currency }}</strong></div>
         <div><span>{{ pe_analysis.valuation.year }} 年盈利估值情景</span><strong>{{ "%.2f"|format(pe_analysis.valuation.price_low) }}–{{ "%.2f"|format(pe_analysis.valuation.price_high) }}</strong></div>
@@ -140,14 +144,16 @@
       </div>
       {% endif %}
       <p>{{ pe_analysis.valuation.reason }}</p>
-      <p class="muted">结论表示当前价格相对你的近一年盈利预测和 PE 区间偏高或偏低；改变任一假设都会改变结论。</p>
+      <p class="muted">结论表示当前价格相对所示年度盈利情景和 PE 区间偏高或偏低；缺少目标日期时不代表未来一年的收益判断。</p>
     </div>
-    <details class="pe-overrides">
+    {% set input_basis = pe_analysis.override_basis or pe_analysis.source_basis %}
+    <details class="pe-overrides" data-basis="{{ input_basis|tojson|forceescape }}">
       <summary>人工覆盖基础数据（留空即使用自动值）</summary>
+      <p class="muted">报价按 {{ security.currency }} 每份交易证券填写。财报币种为 {{ input_basis.reporting_currency or '未知' }}，金额采用{{ {'units':'原币单位', 'thousands':'千原币单位', 'millions':'百万原币单位'}.get(input_basis.amount_unit, '未知单位') }}。净利润取普通股股东应占金额。</p>
       <div class="pe-input-grid">
         <label>基准财年<input data-override="fiscal_year" type="number" min="1900" max="2200" value="{{ pe_analysis.overrides.fiscal_year or '' }}"></label>
         <label>当前价<input data-override="price" type="number" min="0" step="0.01" value="{{ pe_analysis.overrides.price or '' }}"></label>
-        <label>总股本<input data-override="shares_outstanding" type="number" min="0" step="1" value="{{ pe_analysis.overrides.shares_outstanding or '' }}"></label>
+        <label>{{ share_labels.get(input_basis.share_count_type, '股数口径未知') }}<input data-override="shares_outstanding" type="number" min="0" step="1" value="{{ pe_analysis.overrides.shares_outstanding or '' }}"></label>
         <label>基准营收<input data-override="revenue" type="number" min="0" step="1" value="{{ pe_analysis.overrides.revenue or '' }}"></label>
         <label>基准净利润<input data-override="net_income" type="number" step="1" value="{{ pe_analysis.overrides.net_income if pe_analysis.overrides.net_income is not none else '' }}"></label>
       </div>
@@ -172,7 +178,7 @@
         </colgroup>
         <thead><tr><th>年度</th><th>营收增速</th><th>营收</th><th>净利润增速</th><th>净利润</th><th>净利率</th><th>EPS</th><th>PE Low</th><th>PE High</th><th>目标价区间</th><th>相对当前价</th><th>CAGR 区间</th><th>判断</th></tr></thead>
         <tbody>{% for row in pe_analysis.forecast %}<tr data-year-offset="{{ row.year_offset }}">
-          <td><strong>{{ row.year or ("第 " ~ row.year_offset ~ " 年") }}</strong></td>
+          <td><strong>{{ row.year or ("第 " ~ row.year_offset ~ " 年") }}</strong>{% if row.historical %}<small>历史年度情景</small>{% endif %}</td>
           <td><input data-assumption="revenue_growth" type="number" min="-99.99" step="0.01" value="{% if row.revenue_growth is not none %}{{ '%.2f'|format(row.revenue_growth * 100) }}{% endif %}"><span class="input-suffix">%</span></td>
           <td>{% if row.revenue is not none %}{{ "{:,.0f}".format(row.revenue) }}{% else %}—{% endif %}</td>
           <td><input data-assumption="net_income_growth" type="number" min="-99.99" step="0.01" value="{% if row.net_income_growth is not none %}{{ '%.2f'|format(row.net_income_growth * 100) }}{% endif %}"><span class="input-suffix">%</span></td>
@@ -183,7 +189,7 @@
           <td><input data-assumption="pe_high" type="number" min="0.01" step="0.01" value="{{ row.pe_high }}"></td>
           <td>{% if row.price_low is not none %}{{ "%.2f"|format(row.price_low) }}–{{ "%.2f"|format(row.price_high) }}{% else %}—{% endif %}</td>
           <td>{% if row.price_change_low is not none %}{{ "%+.1f"|format(row.price_change_low * 100) }}%<br>{{ "%+.1f"|format(row.price_change_high * 100) }}%{% else %}—{% endif %}</td>
-          <td>{% if row.cagr_low is not none %}{{ "%+.2f"|format(row.cagr_low * 100) }}%<br>{{ "%+.2f"|format(row.cagr_high * 100) }}%{% else %}—{% endif %}</td>
+          <td>{% if row.cagr_low is not none %}{{ "%+.2f"|format(row.cagr_low * 100) }}%<br>{{ "%+.2f"|format(row.cagr_high * 100) }}%{% else %}<span class="muted">缺少目标日期</span>{% endif %}</td>
           <td><span class="valuation-label {{ row.valuation_status }}">{{ row.valuation_label }}</span>{% if row.current_implied_pe is not none %}<small>{{ "%.2f"|format(row.current_implied_pe) }}x</small>{% endif %}</td>
         </tr>{% endfor %}</tbody>
       </table>
@@ -196,11 +202,12 @@
   {% for impact in security.impacts %}
   <article class="impact-row">
     <div><a href="/events/{{ impact.event_id }}"><strong>{{ impact.event_title }}</strong></a><p>{{ impact.thesis }}</p></div>
-    <div><span class="score compact">{{ "%.1f"|format(impact.opportunity_score) }}</span><p>产业链 {{ impact.chain_level }} 阶</p></div>
+    <div><span class="score compact">{{ "%.1f"|format(impact.execution_score) if impact.execution_score is not none else '未知' }}</span><p>证据执行基础分 / 80 · 研究分 {{ "%.1f"|format(impact.research_score) if impact.research_score is not none else '未知' }} / 100</p><p>产业链 {{ impact.chain_level }} 阶</p></div>
   </article>
   {% else %}<div class="empty">尚无已验证事件影响。</div>{% endfor %}
 </section>
 {% endblock %}
 {% block scripts %}
+<script src="/static/company-research.js?v={{ asset_version }}" defer></script>
 {% if security.market in ["US", "HK"] %}<script src="/static/lightweight-charts-5.0.9.standalone.production.js" defer></script><script src="/static/bollinger-reference.js?v={{ asset_version }}" defer></script><script src="/static/daily-bars.js?v={{ asset_version }}" defer></script>{% endif %}
 {% if pe_analysis %}<script src="/static/pe-analysis.js?v={{ asset_version }}" defer></script>{% endif %}{% endblock %}

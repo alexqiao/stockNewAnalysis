@@ -3,28 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any
 
-from .market_research import quote_session_age
-from .scoring import SIGNAL_TTL_MULTIPLIER, trading_sessions_since
+from .event_selection import select_event_checks
 
 
 def _strings(value: Any) -> list[str]:
     return [item.strip() for item in value if isinstance(item, str) and item.strip()] if (
         isinstance(value, list)
     ) else []
-
-
-def _timestamp(value: Any) -> datetime | None:
-    if isinstance(value, str):
-        try:
-            value = datetime.fromisoformat(value)
-        except ValueError:
-            return None
-    if not isinstance(value, datetime):
-        return None
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def build_action_plan(
@@ -47,6 +35,7 @@ def build_action_plan(
         kind: str, title: str, detail: str, when: str, on_pass: str, on_fail: str,
         *, priority: int, source_kind: str = "", source_id: int | None = None,
         source_label: str = "", reference: str = "",
+        condition_ids: list[str] | None = None,
     ) -> None:
         tasks.append({
             "kind": kind, "title": title, "detail": detail, "when": when,
@@ -54,6 +43,7 @@ def build_action_plan(
             "source_kind": source_kind, "source_id": source_id,
             "source_label": source_label, "reference": reference,
             "status": "pending", "status_label": "待核实",
+            **({"condition_ids": condition_ids} if condition_ids is not None else {}),
         })
 
     if action.get("holding_status") == "unknown":
@@ -63,7 +53,7 @@ def build_action_plan(
             priority=0, source_kind="watchlist", source_label="填写持仓状态",
         )
     price_gaps = list(dict.fromkeys(
-        text for text in blockers if any(word in text for word in ("报价", "刷新失败"))
+        text for text in blockers if "报价" in text
     ))
     if price_gaps:
         add(
@@ -89,52 +79,45 @@ def build_action_plan(
             priority=20,
         )
 
-    signal_components = (signal.get("components") or {}) if signal else {}
-    market_name = signal_components.get("market")
-    components = signal_components.get("events", [])
-    contributions = {
-        item.get("event_id"): item.get("contribution", 0)
-        for item in components if isinstance(item, Mapping) and not item.get("expired")
-    } if isinstance(components, list) else {}
-    eligible = []
-    for event in event_checks:
-        occurred_at = _timestamp(event.get("first_disclosed_at") or event.get("occurred_at"))
-        event_id = event.get("event_id")
-        age = (quote_session_age(str(market_name), occurred_at, now)
-               if market_name and occurred_at else trading_sessions_since(occurred_at, now))
-        if (
-            not isinstance(event_id, int) or isinstance(event_id, bool) or event_id <= 0
-            or event.get("status") not in {"complete", "partial"} or occurred_at is None
-            or occurred_at > now + timedelta(minutes=5)
-            or age is None or age > horizon * SIGNAL_TTL_MULTIPLIER
-        ):
-            continue
-        contribution = contributions.get(event_id, 0)
-        weight = abs(float(contribution)) if isinstance(contribution, int | float) else 0.0
-        eligible.append((event, occurred_at, weight))
-    eligible.sort(key=lambda row: (row[2], row[1], row[0]["event_id"]), reverse=True)
+    evidence_ids = set((signal or {}).get("evidence_event_ids") or [])
+    eligible = select_event_checks(signal, event_checks, horizon=horizon, now=now,
+                                   include_supplemental=True)
     seen_events: set[int] = set()
-    for event, _date, _weight in eligible:
+    for event in eligible:
         event_id = int(event["event_id"])
         if event_id in seen_events:
             continue
         source: dict[str, Any] = {
             "source_kind": "event", "source_id": event_id,
-            "source_label": "查看事件与原文", "reference": str(event.get("title") or "待核实事件"),
+            "source_label": "查看事件与原文",
+            "reference": ("补充研究：" if event_id not in evidence_ids else "")
+            + str(event.get("title") or "待核实事件"),
         }
-        proof = _strings(event.get("missing_proof"))
+        verification = event.get("proof_verification") or {}
+        unresolved = [item for item in verification.get("conditions", [])
+                      if item.get("criticality") == "critical"
+                      and item.get("status") != "supported"]
+        proof = ([item["text"] for item in unresolved]
+                 if "conditions" in verification else _strings(event.get("missing_proof")))
         catalysts = _strings(event.get("catalysts"))
         falsifiers = _strings(event.get("falsifiers"))
         if not (proof or catalysts or falsifiers):
             continue
         seen_events.add(event_id)
+        priority_offset = (len(seen_events) - 1) * 100
+        if evidence_ids and event_id not in evidence_ids:
+            priority_offset += 1000
         direction = (event.get("directions") or {}).get(str(horizon), "neutral")
         if proof:
             add(
                 "evidence", "核对这条事件缺少的一手依据", "；".join(proof[:2]),
-                "下一次交易决策前，先核对原始披露", "更新该事件的证据，再重新分析证券影响。",
+                "下一次交易决策前，先核对原始披露",
+                "登记各项条件的证据、原文和判断依据，保存后更新决策与快照。",
                 "未核实的主张继续列为假设，不用其支持新增仓位。",
-                priority=5 if risk_action and direction == "bearish" else 25, **source,
+                priority=priority_offset + (5 if risk_action and direction == "bearish" else 25),
+                condition_ids=[item["condition_id"] for item in unresolved
+                               if isinstance(item.get("condition_id"), str)],
+                **source,
             )
         if catalysts:
             add(
@@ -142,7 +125,7 @@ def build_action_plan(
                 f"相关披露发布后；本次 {horizon} 个交易日评估窗口结束时复查",
                 "记录实际发生时间、结果和原文；与原先假设比较后重新判断。事件发生不等于股价会涨。",
                 "未发生、延期或结果不支持原假设时，重新评估依赖该事件的行动；日期未知时保留待核实。",
-                priority=30, **source,
+                priority=priority_offset + 30, **source,
             )
         if falsifiers:
             consequence = {
@@ -153,7 +136,8 @@ def build_action_plan(
                 "invalidation", "检查什么情况会推翻判断", "；".join(falsifiers[:2]),
                 "一手披露出现时立即复查，不等到窗口结束", consequence,
                 "暂未证伪不代表已经证实，继续跟踪原始证据。",
-                priority=8 if risk_action and direction == "bearish" else 35, **source,
+                priority=priority_offset + (8 if risk_action and direction == "bearish" else 35),
+                **source,
             )
         if len(seen_events) == 2:
             break
