@@ -13,8 +13,9 @@ from sqlalchemy.orm import Session
 
 from ..db import SessionFactory
 from ..holding_models import HoldingPosition, HoldingSnapshot, HoldingSyncRun
-from ..models import Security, Watchlist
+from ..models import Security, Watchlist, WatchlistRevision
 from .ibkr import BrokerError, BrokerPosition, BrokerSnapshot, IBKRReadOnlyClient, numeric
+from .settings_revisions import claim_settings
 
 HOLDINGS_MAX_AGE = timedelta(hours=24)
 HOLDING_FACT_FIELDS = frozenset({"current_quantity", "average_cost", "current_weight"})
@@ -320,9 +321,14 @@ def save_snapshot(session: Session, run: HoldingSyncRun, data: BrokerSnapshot) -
             states[security.id] = holding_status(position.quantity)
     snapshot.data_gaps = gaps
     entries = list(session.scalars(select(Watchlist).order_by(Watchlist.position, Watchlist.id)))
+    existing = {entry.security_id for entry in entries}
+    if states.keys() - existing or any(
+        entry.holding_status != states.get(entry.security_id, "flat") for entry in entries
+    ):
+        version = claim_settings(session, WatchlistRevision, {"id": 1}, None)
+        version.revision += 1
     for entry in entries:
         entry.holding_status = states.get(entry.security_id, "flat")
-    existing = {entry.security_id for entry in entries}
     order = max((entry.position for entry in entries), default=-1) + 1
     for security_id, state in states.items():
         if security_id not in existing:

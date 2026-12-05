@@ -10,12 +10,15 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from .api import _session
 from .decision_models import MacroObservationVintage
 from .models import Article, Event, EventArticle, EventSecurityImpact, Security, Watchlist
 from .research_data_models import ResearchCalendarRevision
+from .schemas import HKFinancialReport
 from .services.coordinator import PipelineBusyError
+from .services.settings_revisions import SettingsConflict
 
 router = APIRouter()
 
@@ -49,6 +52,7 @@ class ClaimUpdate(BaseModel):
 
 class PortfolioInput(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+    expected_revision: int | None = Field(default=None, ge=0)
     total_value: float | None = Field(default=None, gt=0)
     currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     available_cash: float | None = Field(default=None, ge=0)
@@ -56,6 +60,7 @@ class PortfolioInput(BaseModel):
 
 class RiskInput(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+    expected_revision: int | None = Field(default=None, ge=0)
     current_weight: float | None = Field(default=None, ge=0, le=1)
     current_quantity: float | None = Field(default=None, ge=0)
     sector_current_weight: float | None = Field(default=None, ge=0, le=1)
@@ -113,6 +118,7 @@ class ProofReviewInput(BaseModel):
 
 
 class DisclosureInput(BaseModel):
+    financial_report: HKFinancialReport | None = None
     article_id: int | None = Field(default=None, gt=0)
     event_id: int | None = Field(default=None, gt=0)
     title: str = Field(min_length=1, max_length=500)
@@ -272,7 +278,7 @@ def get_proof_verification(event_id: int, request: Request) -> dict[str, Any]:
 def update_proof_verification(
     event_id: int, condition_id: str, payload: ProofReviewInput, request: Request,
 ) -> dict[str, Any]:
-    from .services.proof_verification import save_proof_review
+    from .services.proof_verification import get_event_proof_history, save_proof_review
     from .services.research_cycle import capture_research_state
 
     with _session(request) as session:
@@ -289,7 +295,10 @@ def update_proof_verification(
             session, request.app.state.settings, security_ids, reconcile_inputs=False,
         )
         session.commit()
-        return {**result, "snapshots": capture["snapshots"],
+        proof = {**result, "history": get_event_proof_history(session, event_id)}
+        template = request.app.state.templates.env.get_template("_proof_verification.html")
+        return {**result, "section_html": str(template.module.proof_panel(proof)),
+                "snapshots": capture["snapshots"],
                 "message": "证据核验已保存，相关决策和行动快照已更新。"}
 
 
@@ -408,11 +417,19 @@ def edit_claim(claim_id: int, payload: ClaimUpdate, request: Request) -> dict[st
 
 @router.put("/api/v1/research/portfolio")
 def edit_portfolio(payload: PortfolioInput, request: Request) -> dict[str, Any]:
-    from .services.risk import save_portfolio_risk
+    from .risk_models import PortfolioRiskProfile
+    from .services.risk import PORTFOLIO_FIELDS, save_portfolio_risk
 
     with _session(request) as session:
         try:
-            result = save_portfolio_risk(session, payload.model_dump(exclude_unset=True))
+            fields = payload.model_dump(exclude_unset=True, exclude={"expected_revision"})
+            result = save_portfolio_risk(
+                session, fields, expected_revision=payload.expected_revision,
+            )
+        except SettingsConflict as exc:
+            profile = session.get(PortfolioRiskProfile, 1, populate_existing=True)
+            latest = {key: getattr(profile, key, None) for key in PORTFOLIO_FIELDS}
+            raise HTTPException(409, exc.detail(latest)) from exc
         except ValueError as exc:
             raise _http_error(exc) from exc
         session.commit()
@@ -421,15 +438,18 @@ def edit_portfolio(payload: PortfolioInput, request: Request) -> dict[str, Any]:
 
 @router.put("/api/v1/research/securities/{security_id}/risk")
 def edit_risk(security_id: int, payload: RiskInput, request: Request) -> dict[str, Any]:
-    from .services.risk import save_security_risk
+    from .services.risk import get_risk_inputs, save_security_risk
 
     with _session(request) as session:
         if session.get(Security, security_id) is None:
             raise HTTPException(404, "证券不存在")
         try:
+            fields = payload.model_dump(exclude_unset=True, exclude={"expected_revision"})
             result = save_security_risk(
-                session, security_id, payload.model_dump(exclude_unset=True)
-            )
+                session, security_id, fields, expected_revision=payload.expected_revision)
+        except SettingsConflict as exc:
+            latest = get_risk_inputs(session, security_id)
+            raise HTTPException(409, exc.detail(latest["security"])) from exc
         except ValueError as exc:
             raise _http_error(exc) from exc
         session.commit()
@@ -460,7 +480,7 @@ def add_disclosure(security_id: int, payload: DisclosureInput, request: Request)
     from .services.scoring import rebuild_signal_snapshots
 
     with _session(request) as session:
-        if session.get(Security, security_id) is None:
+        if (security := session.get(Security, security_id)) is None:
             raise HTTPException(404, "证券不存在")
         article = session.get(Article, payload.article_id) if payload.article_id else None
         if payload.article_id and article is None:
@@ -480,8 +500,14 @@ def add_disclosure(security_id: int, payload: DisclosureInput, request: Request)
                 raise HTTPException(422, "所选报道、事件与当前证券不一致，请重新选择")
         try:
             result = record_manual_disclosure(session, security_id, **payload.model_dump(
-                exclude={"article_id", "event_id"},
+                exclude={"article_id", "event_id", "financial_report"},
             ))
+            if security.market == "HK":
+                from .services.research_refresh import register_hk_report
+
+                register_hk_report(session, result, payload.financial_report)
+            elif payload.financial_report:
+                raise ValueError("此处的半年报及年报金额登记适用于港股")
         except (ValueError, LookupError) as exc:
             raise _http_error(exc) from exc
         changed_events = []
@@ -669,6 +695,21 @@ def get_calibration(request: Request) -> dict[str, Any]:
         return calibration_report(session)
 
 
+def _related_reports(session: Session, security_id: int) -> list[dict[str, Any]]:
+    return [
+        {"article_id": row.id, "title": row.title, "event_id": row.event_id,
+         "event_title": row.event_title, "original_source_url": row.original_source_url}
+        for row in session.execute(select(
+            Article.id, Article.title, Article.original_source_url,
+            Event.id.label("event_id"), Event.title.label("event_title"),
+        ).join(EventArticle, EventArticle.article_id == Article.id)
+          .join(Event, Event.id == EventArticle.event_id)
+          .where(Event.id.in_(select(EventSecurityImpact.event_id).where(
+              EventSecurityImpact.security_id == security_id,
+          ))).distinct().order_by(Event.id.desc(), Article.id.desc()).limit(100))
+    ]
+
+
 @router.get("/api/v1/research/securities/{security_id}")
 def research_detail(
     security_id: int, request: Request, summary: bool = False,
@@ -701,22 +742,12 @@ def research_detail(
         return {
             "security": {
                 "id": security.id,
+                "market": security.market,
                 "name": security.name,
                 "symbol": security.symbol,
                 "official_ir_url": (security.provider_data or {}).get("official_ir_url"),
             },
-            "related_reports": [
-                {"article_id": row.id, "title": row.title, "event_id": row.event_id,
-                 "event_title": row.event_title, "original_source_url": row.original_source_url}
-                for row in session.execute(select(
-                    Article.id, Article.title, Article.original_source_url,
-                    Event.id.label("event_id"), Event.title.label("event_title"),
-                ).join(EventArticle, EventArticle.article_id == Article.id)
-                  .join(Event, Event.id == EventArticle.event_id)
-                  .where(Event.id.in_(select(EventSecurityImpact.event_id).where(
-                      EventSecurityImpact.security_id == security_id,
-                  ))).distinct().order_by(Event.id.desc(), Article.id.desc()).limit(100))
-            ],
+            "related_reports": _related_reports(session, security_id),
             "data": get_research_data(session, security_id, summary=summary),
             "market": market,
             "company_research": company,
@@ -758,6 +789,44 @@ def get_research_records(
             raise _http_error(exc) from exc
 
 
+@router.get("/api/v1/research/securities/{security_id}/sections/{section}",
+            response_class=HTMLResponse)
+def research_section(
+    security_id: int, section: Literal["risk", "calendar", "facts", "expectations",
+                                      "financial_results"], request: Request,
+) -> HTMLResponse:
+    from .services.financial_research import get_financial_research
+    from .services.research_data import get_research_data
+    from .services.risk import build_risk_plan, get_risk_inputs
+
+    detail: dict[str, Any] = {}
+    context: dict[str, Any] = {"section": section, "selected": security_id, "research": detail}
+    with _session(request) as session:
+        security = session.get(Security, security_id)
+        if security is None:
+            raise HTTPException(404, "证券不存在")
+        if section == "risk":
+            inputs = get_risk_inputs(session, security_id)
+            detail["risk_inputs"] = inputs
+            context["risk"] = build_risk_plan(session, security_id, risk_inputs=inputs)
+        else:
+            data = get_research_data(session, security_id, summary=True)
+            context.update(data=data, record_counts=data["record_counts"])
+            if section == "facts":
+                detail["related_reports"] = _related_reports(session, security_id)
+                detail["security"] = {
+                    "market": security.market,
+                    "official_ir_url": (security.provider_data or {}).get("official_ir_url"),
+                }
+            if section == "financial_results":
+                detail["financial_analysis"] = get_financial_research(
+                    session, security_id, summary=True,
+                )
+    return request.app.state.templates.TemplateResponse(
+        request=request, name="research.html", context=context,
+    )
+
+
 @router.get("/research", response_class=HTMLResponse)
 def research_page(
     request: Request, security_id: int | None = None,
@@ -793,7 +862,6 @@ def research_page(
             "selected": chosen,
             "research": detail,
             "verification": get_fact_verification(request, chosen, limit=20),
-            "calibration": get_calibration(request),
             "all_claims": page["items"], "claims_scope": claims_scope,
             "claim_status": claim_status or "", "claims_next_url": next_url,
             "claims_first_url": "/research?" + urlencode(pagination) + "#claims",

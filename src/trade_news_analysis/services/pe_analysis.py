@@ -8,13 +8,13 @@ from datetime import UTC, date, datetime, timedelta
 from math import isfinite
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import PEAnalysisProfile, Security, utc_now
 from ..schemas import PEAnalysisUpdate
 from .market_research import number, parse_time, quote_session_age, utc
 from .providers import FundamentalSnapshot
+from .settings_revisions import claim_settings
 
 FORECAST_YEARS = 4
 SOURCE_TTL = timedelta(hours=24)
@@ -33,36 +33,40 @@ def default_assumptions() -> list[dict[str, Any]]:
     ]
 
 
-def get_or_create_profile(session: Session, security: Security) -> PEAnalysisProfile:
-    profile = session.scalar(
-        select(PEAnalysisProfile).where(PEAnalysisProfile.security_id == security.id)
-    )
-    if profile is None:
-        profile = PEAnalysisProfile(
-            security_id=security.id,
-            assumptions=default_assumptions(),
-        )
-        session.add(profile)
-        session.flush()
+def get_or_create_profile(
+    session: Session, security: Security, expected_revision: int | None = None,
+) -> PEAnalysisProfile:
+    profile = claim_settings(
+        session, PEAnalysisProfile, {"security_id": security.id}, expected_revision)
+    if not profile.assumptions:
+        profile.assumptions = default_assumptions()
     return profile
 
 
 def apply_update(profile: PEAnalysisProfile, payload: PEAnalysisUpdate) -> None:
     overrides = payload.overrides
     now = utc_now()
-    profile.fiscal_year_override = overrides.fiscal_year
-    profile.price_override = overrides.price
-    profile.manual_price_updated_at = now if overrides.price is not None else None
-    profile.shares_outstanding_override = overrides.shares_outstanding
-    profile.revenue_override = overrides.revenue
-    profile.net_income_override = overrides.net_income
-    if "override_basis" in payload.model_fields_set:
-        profile.override_basis = asdict(payload.override_basis) if payload.override_basis else None
-    elif all(value is None for value in (
+    if "overrides" in payload.model_fields_set or "override_basis" not in payload.model_fields_set:
+        profile.fiscal_year_override = overrides.fiscal_year
+        if overrides.price != profile.price_override or profile.manual_price_updated_at is None:
+            profile.manual_price_updated_at = now if overrides.price is not None else None
+        profile.price_override = overrides.price
+        profile.shares_outstanding_override = overrides.shares_outstanding
+        profile.revenue_override = overrides.revenue
+        profile.net_income_override = overrides.net_income
+    basis_only = all(value is None for value in (
         overrides.revenue, overrides.net_income, overrides.shares_outstanding,
-    )):
+    ))
+    if "override_basis" in payload.model_fields_set:
+        manual = asdict(payload.override_basis) if payload.override_basis else {}
+        if any(manual.values()) and (payload.basis_scope == "all_inputs" or
+                                    (basis_only and payload.basis_scope is None)):
+            manual["basis_scope"] = "all_inputs"
+        profile.override_basis = manual or None
+    elif basis_only and (profile.override_basis or {}).get("basis_scope") != "all_inputs":
         profile.override_basis = None
     profile.assumptions = [item.model_dump() for item in payload.assumptions]
+    profile.revision = (profile.revision or 0) + 1
     profile.updated_at = now
 
 
@@ -72,27 +76,81 @@ def apply_snapshot(
     attempted_at: datetime | None = None,
 ) -> None:
     now = attempted_at or utc_now()
-    profile.source_fiscal_year = snapshot.fiscal_year
-    profile.source_price = snapshot.price
-    profile.source_market_cap = snapshot.market_cap
-    profile.source_shares_outstanding = snapshot.shares_outstanding
-    profile.source_revenue = snapshot.revenue
-    profile.source_net_income = snapshot.net_income
-    profile.source_basis = snapshot.valuation_basis()
-    profile.source_name = snapshot.source
+    basis = dict(profile.source_basis or {})
+    incoming = {key: value for key, value in snapshot.valuation_basis().items()
+                if value is not None and value != ""}
+    # Revenue and profit share one period, currency and scale. A partial new
+    # statement cannot re-label the amount retained from the previous statement.
+    financial_keys = ("financial_period_end", "reporting_currency", "amount_unit",
+                      "net_income_basis")
+    share_keys = ("share_count_type", "share_count_unit", "share_count_as_of")
+    fx_keys = ("fx_rate", "fx_date", "fx_source")
+    unconfirmed = set(basis.pop("unconfirmed_fields", []))
+    new_source = bool(profile.source_name and snapshot.source != profile.source_name)
+    changed_period = (snapshot.fiscal_year is not None and profile.source_fiscal_year is not None
+                      and snapshot.fiscal_year != profile.source_fiscal_year) or any(
+        key in incoming and basis.get(key) is not None and incoming[key] != basis[key]
+        for key in financial_keys
+    )
+    retain_statement = changed_period and (
+        (snapshot.revenue is None and profile.source_revenue is not None)
+        or (snapshot.net_income is None and profile.source_net_income is not None)
+    )
+    if retain_statement:
+        for key in financial_keys:
+            incoming.pop(key, None)
+    else:
+        if new_source or changed_period:
+            unconfirmed.update((basis.keys() & financial_keys) - incoming.keys())
+        for field in ("fiscal_year", "revenue", "net_income"):
+            value = getattr(snapshot, field)
+            if value is not None:
+                setattr(profile, f"source_{field}", value)
+    if snapshot.shares_outstanding is not None:
+        if new_source or incoming.get("quote_share_unit", basis.get("quote_share_unit")) != (
+            basis.get("quote_share_unit")
+        ):
+            unconfirmed.update(key for key in share_keys if key in basis and key not in incoming)
+        profile.source_shares_outstanding = snapshot.shares_outstanding
+    elif profile.source_shares_outstanding is not None:
+        for key in share_keys:
+            incoming.pop(key, None)
+    if snapshot.price is not None:
+        if new_source:
+            unconfirmed.update(key for key in ("quote_currency", "quote_share_unit", "adr_ratio")
+                               if key in basis and key not in incoming)
+        profile.source_price = snapshot.price
+        profile.source_fetched_at = now
+        profile.source_name = snapshot.source
+    elif profile.source_price is not None:
+        incoming.pop("quote_currency", None)
+    if snapshot.market_cap is not None:
+        profile.source_market_cap = snapshot.market_cap
+    # A cached conversion rate belongs to one specific currency pair.
+    pair_changed = any(key in incoming and basis.get(key) != incoming[key]
+                       for key in ("reporting_currency", "quote_currency"))
+    if pair_changed and basis.get("fx_rate") is not None:
+        unconfirmed.update(key for key in fx_keys if key in basis)
+    unconfirmed.difference_update(incoming)
+    basis.update(incoming)
+    if unconfirmed:
+        basis["unconfirmed_fields"] = sorted(unconfirmed)
+    profile.source_basis = basis
     profile.source_attempted_at = now
-    profile.source_fetched_at = now
-    missing = _missing_base_fields(
-        snapshot.fiscal_year,
-        snapshot.price,
-        snapshot.revenue,
-        snapshot.net_income,
-        snapshot.shares_outstanding,
-    )
-    _, _, basis_reason = _eps_scale(profile.source_basis, snapshot.fiscal_year, now.date())
-    profile.source_error = (
-        f"缺少自动数据：{'、'.join(missing)}" if missing else basis_reason or None
-    )
+    missing = _missing_base_fields(snapshot.fiscal_year, snapshot.price, snapshot.revenue,
+                                   snapshot.net_income, snapshot.shares_outstanding)
+    _, _, basis_reason = _eps_scale(_confirmed_source_basis(basis),
+                                    profile.source_fiscal_year, now.date())
+    notes = []
+    if missing:
+        notes.append(f"本次缺少自动数据：{'、'.join(missing)}。已有值保留原口径。")
+    if retain_statement:
+        notes.append("新报表口径与已保存金额不同，等待同口径的完整营收和净利润。")
+    if unconfirmed:
+        notes.append("已保留旧口径。新来源、币种或期间尚未确认的字段需重新核对。")
+    if basis_reason:
+        notes.append(basis_reason)
+    profile.source_error = " ".join(notes) or None
     profile.source_status = "partial" if profile.source_error else "ready"
     profile.updated_at = now
 
@@ -305,24 +363,42 @@ def calculate_forecast(
     return status, rows, warnings
 
 
+def _confirmed_source_basis(source: Mapping[str, Any]) -> dict[str, Any]:
+    unconfirmed = source.get("unconfirmed_fields", [])
+    return {key: value for key, value in source.items()
+            if key != "unconfirmed_fields" and key not in unconfirmed}
+
+
 def _effective_basis(
     source: Mapping[str, Any], manual: Mapping[str, Any], overrides: Mapping[str, Any],
     quote_currency: str | None, listing_currency: str,
 ) -> dict[str, Any]:
+    confirmed = ({**source, **{k: v for k, v in manual.items() if v is not None}}
+                 if manual.get("basis_scope") == "all_inputs" else None)
     income = manual if overrides["net_income"] is not None else source
     revenue = manual if overrides["revenue"] is not None else source
     shares = manual if overrides["shares_outstanding"] is not None else source
+    if confirmed is not None:
+        income = revenue = shares = confirmed
     result = dict(income)
+    result.pop("basis_scope", None)
     if any(revenue.get(key) != income.get(key)
            for key in ("amount_unit", "reporting_currency", "financial_period_end")):
         result["amount_unit"] = None
     result.update({key: shares.get(key) for key in
                    ("share_count_type", "share_count_unit", "share_count_as_of")})
-    result.update(quote_currency=quote_currency, listing_currency=listing_currency,
-                  quote_share_unit=source.get("quote_share_unit") or manual.get("quote_share_unit"),
-                  adr_ratio=source.get("adr_ratio") or manual.get("adr_ratio"))
+    listing = confirmed or source
+    result.update(
+        quote_currency=quote_currency, listing_currency=listing_currency,
+        quote_share_unit=listing.get("quote_share_unit") or manual.get("quote_share_unit"),
+        adr_ratio=listing.get("adr_ratio") or manual.get("adr_ratio"),
+    )
     # A replacement price may be denominated in a different currency from the source price.
-    fx = next((basis for basis in (manual, source) if basis.get("fx_rate") is not None
+    manual_fx = dict(manual)
+    if confirmed is not None:
+        manual_fx.update(reporting_currency=confirmed.get("reporting_currency"),
+                         quote_currency=confirmed.get("quote_currency"))
+    fx = next((basis for basis in (manual_fx, source) if basis.get("fx_rate") is not None
                and basis.get("reporting_currency") == income.get("reporting_currency")
                and basis.get("quote_currency") == quote_currency), {})
     result.update({key: fx.get(key) for key in ("fx_rate", "fx_date", "fx_source")})
@@ -353,6 +429,7 @@ def analysis_response(
         "net_income": profile.source_net_income if profile else None,
     }
     source_basis = (profile.source_basis or {}) if profile else {}
+    confirmed_source = _confirmed_source_basis(source_basis)
     manual_basis = (profile.override_basis or {}) if profile else {}
     effective_inputs: dict[str, dict[str, Any]] = {}
     for field in ("fiscal_year", "price", "shares_outstanding", "revenue", "net_income"):
@@ -381,13 +458,16 @@ def analysis_response(
         effective_inputs["price"] = {"value": comparison_quote["price"], "provenance": "market"}
         price_as_of = comparison_quote["as_of"]
         price_source = comparison_quote["source"]
+    auto_currency = confirmed_source.get("quote_currency")
+    if manual_basis.get("basis_scope") == "all_inputs":
+        auto_currency = manual_basis.get("quote_currency") or auto_currency
     quote_currency = {
-        "auto": source_basis.get("quote_currency"),
+        "auto": auto_currency,
         "manual": manual_basis.get("quote_currency") or security.currency,
         "market": security.currency,
     }[effective_inputs["price"]["provenance"]]
     basis = _effective_basis(
-        source_basis, manual_basis, overrides, quote_currency, security.currency,
+        confirmed_source, manual_basis, overrides, quote_currency, security.currency,
     )
     status, forecast, warnings = calculate_forecast(
         fiscal_year=effective_inputs["fiscal_year"]["value"],
@@ -437,6 +517,7 @@ def analysis_response(
             "name": security.name,
             "currency": security.currency,
         },
+        "revision": (profile.revision or 0) if profile else 0,
         "status": status,
         "source": {
             "name": profile.source_name if profile else "investormate/yfinance",
@@ -447,7 +528,9 @@ def analysis_response(
         },
         "source_data": source_data,
         "source_basis": source_basis,
-        "override_basis": manual_basis,
+        "confirmed_source_basis": confirmed_source,
+        "override_basis": {k: v for k, v in manual_basis.items() if k != "basis_scope"},
+        "basis_scope": manual_basis.get("basis_scope", "manual_inputs"),
         "valuation_basis": basis,
         "overrides": overrides,
         "effective_inputs": effective_inputs,

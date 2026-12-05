@@ -1,18 +1,67 @@
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
+from sqlalchemy import event as sql_event
 from sqlalchemy import func, select
 
 from trade_news_analysis.db import SessionFactory
 from trade_news_analysis.models import Event, Security, SecuritySignalSnapshot
 from trade_news_analysis.research_data_models import ResearchSourceState
 from trade_news_analysis.risk_models import ActionDecisionSnapshot, SecurityRiskProfile
+from trade_news_analysis.services.research_refresh import _save_finnhub
 from trade_news_analysis.workflow_models import ActionTask
 
 from . import test_decisions_api as fixtures
 
 decision_security = fixtures.decision_security
 decisions_client = fixtures.decisions_client
+
+
+def test_hk_noncalendar_interim_and_annual_reports_reach_company_panel(
+    decisions_client: TestClient, session_factory: SessionFactory,
+) -> None:
+    with session_factory() as session:
+        security = Security(market="HK", exchange="HKEX", symbol="00700.HK", name="港股样本")
+        session.add(security)
+        session.commit()
+        sid = security.id
+    endpoint = f"/api/v1/research/securities/{sid}/disclosures"
+    reports = [("中期報告", "09-30", "半年度报告"), ("Annual report", "03-31", "年度报告")]
+    for year, amount in [(2024, 100), (2025, 120)]:
+        for title, end, label in reports:
+            end_year = year + int(end == "03-31")
+            data = {"title": f"{year} {title}", "source_url": f"https://www1.hkexnews.hk/{year}/{end}",
+                    "excerpt": f"Revenue {amount} HKD", "financial_report": {
+                        "period_start": f"{year}-04-01", "period_end": f"{end_year}-{end}",
+                        "currency": "HKD", "revenue": amount}}
+            result = decisions_client.post(endpoint, json=data)
+            assert result.status_code == 200 and result.json()["form"] == label
+    page = decisions_client.get(f"/securities/{sid}").text
+    assert "半年度" in page and "120.00 HKD" in page and "基数 100.00 HKD" in page
+    assert "2025-04-01" in page and "2025-09-30" in page and "年度收入同比 +20.0%" in page
+
+
+def test_research_page_shows_archived_finnhub_estimate_and_missing_denominator(
+    decisions_client: TestClient, decision_security: tuple[int, int],
+    session_factory: SessionFactory,
+) -> None:
+    sid, _ = decision_security
+    early = datetime.now(UTC) - timedelta(days=20)
+    day = early + timedelta(days=5)
+    row = {"financial_period": "FY-H1", "date": day.date().isoformat(), "epsEstimate": 0.75,
+           "currency": "EUR"}
+    with session_factory() as session:
+        security = session.get(Security, sid)
+        assert security is not None
+        for data, stamp in [(row, early), ({**row, "epsActual": 1}, day + timedelta(days=1))]:
+            _save_finnhub(session, security, [data], "calendar/earnings", stamp, dividends=False)
+        session.commit()
+    page = BeautifulSoup(decisions_client.get(f"/research?security_id={sid}").text, "html.parser")
+    results = page.select_one("#financial-results").get_text(" ", strip=True)
+    for expected in ("FY-H1", "发布前存档预期 0.75", "预期存在但缺单位口径", "每股口径"):
+        assert expected in results
 
 
 def test_capture_tasks_is_persistent_and_reads_do_not_create_records(
@@ -260,3 +309,37 @@ def test_workbench_manual_disclosure_calendar_and_actual_input(
     assert page.status_code == 200
     assert "研究与行动工作台" in page.text
     assert "季度财报" in page.text
+
+
+def test_workbench_and_saved_risk_fragment_do_not_read_action_history(
+    decisions_client: TestClient, decision_security: tuple[int, int],
+    session_factory: SessionFactory,
+) -> None:
+    security_id, _ = decision_security
+    with session_factory() as session:
+        engine = session.get_bind()
+    statements = []
+
+    def record_sql(conn: Any, cursor: Any, sql: str, *args: Any) -> None:
+        statements.append(sql)
+
+    sql_event.listen(engine, "before_cursor_execute", record_sql)
+    try:
+        page = decisions_client.get("/research", params={"security_id": security_id})
+        assert page.status_code == 200
+        soup = BeautifulSoup(page.text, "html.parser")
+        calibration = soup.select_one("#load-calibration")
+        assert calibration["data-endpoint"] == "/api/v1/research/calibration"
+        assert decisions_client.put(f"/api/v1/research/securities/{security_id}/risk",
+                                    json={"stop_price": 95}).status_code == 200
+        for section in ("risk", "calendar", "facts", "expectations", "financial-results"):
+            response = decisions_client.get(soup.select_one(f"#{section}")["data-summary-url"])
+            assert response.status_code == 200
+            assert "<html" not in response.text
+            fragment = BeautifulSoup(response.text, "html.parser")
+            assert fragment.section["id"] == section
+            if section == "risk":
+                assert float(fragment.select_one('[name="stop_price"]')["value"]) == 95
+        assert all("action_decision_snapshots" not in sql for sql in statements)
+    finally:
+        sql_event.remove(engine, "before_cursor_execute", record_sql)

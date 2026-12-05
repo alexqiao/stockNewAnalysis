@@ -21,6 +21,7 @@ from trade_news_analysis.models import (
     Theme,
 )
 from trade_news_analysis.research_data_models import ResearchFinancialFact
+from trade_news_analysis.schemas import CandidateCompany, ImpactPayload
 from trade_news_analysis.services.analysis import EventAnalyzer, build_event_prompt, extract_json
 from trade_news_analysis.services.llm_gateway import Quote
 
@@ -171,6 +172,47 @@ def test_two_stage_analysis_resolves_only_known_security(
     assert result.unresolved_candidates[0]["symbol"] == "FAKE"
 
 
+@pytest.mark.parametrize(("symbol", "name"), [
+    ("0700.HK", "unknown"), ("00700.HK", "unknown"), ("BAD", "腾讯控股"),
+    ("BAD", "tencent"), ("BAD", "腾讯"),
+])
+def test_hk_identity_and_exact_name_fallback(session: Session, symbol: str, name: str) -> None:
+    security = Security(market="HK", exchange="HKEX", symbol="00700.HK", name="腾讯控股",
+                        aliases=["Tencent", "腾讯"])
+    session.add(security)
+    session.flush()
+    candidate = CandidateCompany(name=name, symbol=symbol, market="HK",
+                                 supply_chain_role="发行人", themes=["软件"])
+    assert EventAnalyzer._candidate_security(session, candidate) == security
+
+
+def test_a_market_qualified_ticker_and_chinese_alias(session: Session) -> None:
+    sh = Security(market="A", exchange="SH", symbol="000001.SH", name="示例甲")
+    sz = Security(market="A", exchange="SZ", symbol="000001.SZ", name="示例乙", aliases=["乙简称"])
+    session.add_all([sh, sz])
+    session.flush()
+    candidate = CandidateCompany(name="乙简称", symbol="000001.SS", market="A",
+                                 supply_chain_role="发行人", themes=["金融"])
+    assert EventAnalyzer._candidate_security(session, candidate) == sh
+    candidate.symbol = "000002.SH"
+    assert EventAnalyzer._candidate_security(session, candidate) == sz
+
+
+def test_ambiguous_name_is_kept_with_all_security_choices(
+    session: Session, settings: Settings,
+) -> None:
+    session.add(Security(market="US", exchange="NYSE", symbol="OTHER", name="Other",
+                         aliases=["Apple Inc."]))
+    event = add_pending_event(session)
+    first = VALID_EVENT_PAYLOAD["candidates"][0]
+    payload = {**VALID_EVENT_PAYLOAD, "candidates": [{**first, "symbol": "WRONG"}]}
+    EventAnalyzer(settings, completion=lambda *_: json.dumps(payload)).analyze_event(session, event)
+    conflict, = event.unresolved_candidates
+    assert conflict["research_status"] == "identity_conflict"
+    assert {row["symbol"] for row in conflict["matching_securities"]} == {"AAPL", "OTHER"}
+    assert not event.impacts
+
+
 def test_analysis_receives_available_financial_facts_and_explicit_market_gaps(
     session: Session, settings: Settings,
 ) -> None:
@@ -203,6 +245,30 @@ def test_analysis_receives_available_financial_facts_and_explicit_market_gaps(
     assert '"status": "missing"' in prompt
     assert "X 核验记录只用于" in prompt
     assert "年度/TTM 数据只支持经营背景" in prompt
+    assert '"exposure_bases": [{"concept": "us-gaap:Revenues"' in prompt
+
+
+def test_financial_anchors_round_trip_with_legacy_and_horizon_overrides(
+    session: Session, settings: Settings,
+) -> None:
+    old = ImpactPayload.model_validate_json(json.dumps(VALID_IMPACT_PAYLOAD))
+    assert old.exposure_basis is None and old.impacts["5"].missing_key_variable is None
+    anchors = {"affected_line_item": "利润表服务收入", "exposure_basis": "财报 #11 上年服务收入",
+               "applicable_period": "2026Q3", "falsification_trigger": "续费率低于上季",
+               "missing_key_variable": "已签约客户的续费金额"}
+    data = {**VALID_IMPACT_PAYLOAD, **anchors, "impacts": {
+        **old.model_dump()["impacts"],
+        "20": {**old.impacts["20"].model_dump(), "applicable_period": "2026Q4"},
+    }}
+    responses = iter([VALID_EVENT_PAYLOAD, data])
+    event = add_pending_event(session)
+    EventAnalyzer(settings, completion=lambda *_: json.dumps(next(responses))).analyze_event(
+        session, event,
+    )
+    session.expire_all()
+    impact = session.scalars(select(EventSecurityImpact)).one()
+    assert {key: impact.impacts["5"][key] for key in anchors} == anchors
+    assert impact.impacts["20"]["applicable_period"] == "2026Q4"
 
 
 def test_analyzer_repairs_invalid_event_json_once(

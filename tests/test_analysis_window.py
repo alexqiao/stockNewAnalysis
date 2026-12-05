@@ -8,7 +8,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from trade_news_analysis.config import Settings
-from trade_news_analysis.models import Article, Event, EventArticle
+from trade_news_analysis.models import (
+    Article,
+    Event,
+    EventArticle,
+    EventSecurityImpact,
+    Security,
+    Watchlist,
+)
 from trade_news_analysis.services.analysis import EventAnalyzer, pending_analysis_predicate
 from trade_news_analysis.services.analysis_window import (
     RECENT_NEWS_DAYS,
@@ -164,3 +171,22 @@ def test_finish_callback_runs_when_analyzer_raises(
     with pytest.raises(RuntimeError, match="isolated failure"):
         analyzer.analyze_pending(session, on_event_finish=lambda item: finished.append(item.id))
     assert finished == [record.id]
+
+
+def test_same_priority_prefers_active_watchlist_then_latest_news(
+    session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apple = session.scalars(select(Security).where(Security.symbol == "AAPL")).one()
+    session.query(Watchlist).filter(Watchlist.security_id != apple.id).update({"active": False})
+    old = add_event(session, "unrelated", [NOW - timedelta(days=4)])
+    named = add_event(session, "Apple 新订单", [NOW - timedelta(days=3)])
+    symbol = add_event(session, "aapl 新公告", [NOW - timedelta(days=2)])
+    linked = add_event(session, "发行人公告", [NOW - timedelta(days=1)])
+    new = add_event(session, "MSFT 最新公告", [NOW])
+    session.add(EventSecurityImpact(event_id=linked.id, security_id=apple.id, is_current=False))
+    session.commit()
+    analyzer = EventAnalyzer(settings, completion=lambda *_: "unused")
+    monkeypatch.setattr("trade_news_analysis.services.analysis.utc_now", lambda: NOW)
+    monkeypatch.setattr(analyzer, "analyze_event", lambda _, event, **kw: event)
+    assert analyzer.analyze_pending(session) == 5
+    assert analyzer.last_processed_event_ids == [linked.id, symbol.id, named.id, new.id, old.id]

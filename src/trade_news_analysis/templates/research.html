@@ -1,4 +1,4 @@
-{% extends "base.html" %}
+{% extends "_section.html" if section else "base.html" %}
 {% from "_workflow.html" import claims_panel %}
 {% from "_company_research.html" import company_panel %}
 {% from "_fact_verification.html" import verification_panel %}
@@ -39,7 +39,8 @@
 {{ company_panel(research.company_research, selected) }}
 {% set data = research.data %}{% set market = research.market %}{% set risk = research.risk %}
 {% set record_counts = data.get('record_counts', {}) %}
-<section class="analysis-panel" id="calendar"><h2>事件日历与改期记录</h2>
+{% block calendar scoped %}
+<section class="analysis-panel" id="calendar" data-summary-url="/api/v1/research/securities/{{ selected }}/sections/calendar"><h2>事件日历与改期记录</h2>
 <p class="muted">只有日期时不假定盘前或盘后；宏观日历不包含市场一致预期。改期会保留旧版本。</p>
 <p class="muted">当前展示 {{ data.calendar|length }} / {{ record_counts.get('calendar', data.calendar|length) }} 个事件的最新安排；展开查看全部。</p>
 <div class="table-scroll" tabindex="0" role="region" aria-label="当前事件日历，可横向滚动"><table><thead><tr><th>时间与时区</th><th>事件</th><th>确认状态 / 版本</th><th>来源</th></tr></thead><tbody>
@@ -53,29 +54,40 @@
 <label>公告中的日期<input name="scheduled_date" type="date" required></label><label>精确时间（含时区，可留空）<input name="scheduled_at" placeholder="2026-10-20T16:30:00-04:00"></label><label>时区<input name="timezone" value="America/New_York" required></label>
 <label>状态<select name="status"><option value="confirmed">已确认</option><option value="estimated">预计</option><option value="cancelled">已取消</option></select></label><label>官方披露 URL<input name="source_url" type="url" required></label><button class="secondary">保存日历版本</button><p role="status"></p></form></details>
 </section>
-<section class="analysis-panel" id="facts"><h2>原始披露与财务事实</h2>
+{% endblock %}
+{% block facts scoped %}
+<section class="analysis-panel" id="facts" data-summary-url="/api/v1/research/securities/{{ selected }}/sections/facts"><h2>原始披露与财务事实</h2>
 <details><summary>登记公司投资者关系页面</summary><form class="research-form" data-method="PUT" data-endpoint="/api/v1/research/securities/{{ selected }}/official-source"><label>公司 IR 页面<input name="official_ir_url" type="url" required value="{{ research.security.official_ir_url or '' }}"></label><label><input name="confirmed_company_site" type="checkbox" required>我已确认该页面属于当前公司</label><button class="secondary">保存官方来源</button><p role="status"></p></form><p class="muted">登记后，可保存同网站发布的财报、指引和事件原文。系统不自动抓取未核实的公司域名。</p></details>
 <p class="muted">保留财务期间、单位和提交版本。SEC 标准标签不保证覆盖分部、自定义口径或所有公司指引。</p>
 <p class="muted">当前展示 {{ data.disclosures[:12]|length }} / {{ record_counts.get('disclosures', data.disclosures|length) }} 份披露，{{ data.financial_facts[:24]|length }} / {{ record_counts.get('financial_facts', data.financial_facts|length) }} 条财务事实。</p>
-{% for item in data.disclosures[:12] %}<article class="social-context-post"><a href="{{ item.source_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a><p>{{ item.excerpt or '已保存出处，正文仍需打开原始文件核对。' }}</p><small>{{ item.source }} · {{ item.content_status }} · 发布 {{ item.published_at or '未知' }} · 获取 {{ item.observed_at }}</small></article>{% endfor %}
+{% for item in data.disclosures[:12] %}<article class="social-context-post"><a href="{{ item.source_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a><p>{{ item.excerpt or '已保存出处，正文仍需打开原始文件核对。' }}</p><small>{{ item.source }} · {{ item.content_status }}{% if item.form %} · {{ item.form }}{% endif %} · 发布 {{ item.published_at or '未知' }} · 获取 {{ item.observed_at }}</small></article>{% endfor %}
 <div class="table-scroll"><table><thead><tr><th>事实</th><th>期间</th><th>数值 / 单位</th><th>原文与可用时间</th></tr></thead><tbody>{% for fact in data.financial_facts[:24] %}<tr><td>{{ fact.concept }}</td><td>{{ fact.period_start or '' }} 至 {{ fact.period_end }}</td><td>{{ fact.value }} {{ fact.unit }}</td><td><a href="{{ fact.source_url }}" target="_blank" rel="noopener noreferrer">{{ fact.form }} {{ fact.accession }} ↗</a><small>{{ fact.available_at }}</small></td></tr>{% else %}<tr><td colspan="4">尚未获得可验证财务事实，请刷新来源或登记官方披露。</td></tr>{% endfor %}</tbody></table></div>
 {{ records_browser('disclosures', '查看全部原始披露', record_counts.get('disclosures', data.disclosures|length), selected, data.as_of) }}
 {{ records_browser('financial_facts', '查看全部财务事实', record_counts.get('financial_facts', data.financial_facts|length), selected, data.as_of) }}
-<details><summary>登记 A / HK / US 官方原文</summary><form class="research-form" data-endpoint="/api/v1/research/securities/{{ selected }}/disclosures"><label>关联已有报道（可选）<select name="article_id" data-related-report><option value="">仅登记原文，不关联报道</option>{% for report in research.related_reports %}<option value="{{ report.article_id }}" data-event-id="{{ report.event_id }}">{{ report.event_title }} · {{ report.title }}</option>{% endfor %}</select></label><input type="hidden" name="event_id"><label>标题<input name="title" required></label><label>原文链接<input name="source_url" type="url" required></label><label>实际发布时间（含时区，可留空）<input name="published_at" placeholder="2026-09-16T08:00:00+08:00"></label><label>待核对的原文摘录<textarea name="excerpt" maxlength="10000"></textarea></label><button class="secondary">保存原文出处</button><p role="status"></p></form></details>
+<details><summary>登记 A / HK / US 官方原文</summary><form class="research-form" data-endpoint="/api/v1/research/securities/{{ selected }}/disclosures"><label>关联已有报道（可选）<select name="article_id" data-related-report><option value="">仅登记原文，不关联报道</option>{% for report in research.related_reports %}<option value="{{ report.article_id }}" data-event-id="{{ report.event_id }}">{{ report.event_title }} · {{ report.title }}</option>{% endfor %}</select></label><input type="hidden" name="event_id"><label>标题<input name="title" required></label><label>原文链接<input name="source_url" type="url" required></label><label>实际发布时间（含时区，可留空）<input name="published_at" placeholder="2026-09-16T08:00:00+08:00"></label><label>待核对的原文摘录<textarea name="excerpt" maxlength="10000"></textarea></label>{% if research.security.market == 'HK' %}
+<details><summary>录入港股半年报或年报金额</summary><p>按原文填写实际起止日和报告币种。金额换算为元，股数换算为股。</p>
+{% for field, label, type in [('period_start','报告期起始日','date'),('period_end','报告期截止日','date'),('currency','报告币种','text'),('revenue','收入','number'),('net_income','归母净利润','number'),('operating_cash_flow','经营现金流','number'),('diluted_shares','稀释加权平均股数','number')] %}
+<label>{{ label }}<input name="report_{{ field }}" type="{{ type }}" data-report-field="{{ field }}" {% if type == 'number' %}step="any"{% elif field == 'currency' %}pattern="[A-Z]{3}"{% endif %}></label>{% endfor %}</details>
+{% endif %}<button class="secondary">保存原文出处</button><p role="status"></p></form></details>
 </section>
-<section class="analysis-panel" id="expectations"><h2>发布前预期与实际值</h2>
+{% endblock %}
+{% block expectations scoped %}
+<section class="analysis-panel" id="expectations" data-summary-url="/api/v1/research/securities/{{ selected }}/sections/expectations"><h2>发布前预期与实际值</h2>
 <p class="muted">只有发布前已保存、期间和单位一致的预期才可比较。后补数据不会冒充当时已知；提供方估计不等于纯市场一致预期。</p>
 <p class="muted">当前展示 {{ data.expectations|length }} / {{ record_counts.get('expectations', data.expectations|length) }} 条预期；展开查看全部。</p>
-{% for item in data.expectations %}<p>{{ item.metric }}：{{ item.value }} {{ item.unit }} · {{ '发布前已记录' if item.is_pre_release else '后获知 / 不用于发布前比较' }} · {{ item.source }} · {{ item.observed_at }}</p>{% else %}<p>暂无有效的发布前预期，不能判断是否“超预期”。</p>{% endfor %}
+{% for item in data.expectations %}<p>{{ item.metric }} · {{ item.financial_period or "报告期待补" }}：{{ item.value }} {{ item.unit }}{% if item.missing_fields %} · 预期存在但缺单位口径 · {{ item.missing_fields|join("、") }}{% endif %} · {{ '发布前已记录' if item.is_pre_release else '后获知 / 不用于发布前比较' }} · {{ item.source }} · {{ item.observed_at }}</p>{% else %}<p>暂无有效的发布前预期，不能判断是否“超预期”。</p>{% endfor %}
 {{ records_browser('expectations', '查看全部发布前预期与指引', record_counts.get('expectations', data.expectations|length), selected, data.as_of) }}
 <details><summary>在发布前记录预期 / 公司指引</summary><form class="research-form" data-endpoint="/api/v1/research/securities/{{ selected }}/expectations"><label>关联事件<select name="event_key" required>{% for event in data.calendar if event.security_id == selected %}<option value="{{ event.event_key }}">{{ event.title }} · {{ event.scheduled_date }}</option>{% endfor %}</select></label><label>指标<input name="metric" required placeholder="eps / revenue / 指引指标"></label><label>预期数值<input name="value" type="number" step="any" required></label><label>单位<input name="unit" required placeholder="USD/share 或 USD"></label><label>财务期间<input name="financial_period" required placeholder="2026Q3"></label><label>出处<input name="source_url" type="url" required></label><label>出处声明的预期时间（含时区，可空）<input name="expected_at"></label><button class="secondary">记录当前可知的预期</button><p role="status"></p></form></details>
 </section>
-<section class="analysis-panel" id="financial-results"><h2>季度 / TTM 与预期差</h2><p class="muted">TTM 指最近连续 12 个月；仅在相同指标、单位和实际财务期间可比时计算。</p>
+{% endblock %}
+{% block financial_results scoped %}
+<section class="analysis-panel" id="financial-results" data-summary-url="/api/v1/research/securities/{{ selected }}/sections/financial_results"><h2>季度 / TTM 与预期差</h2><p class="muted">TTM 指最近连续 12 个月；仅在相同指标、单位和实际财务期间可比时计算。</p>
 <details><summary>从官方原文确认财报实际值</summary><form class="research-form" data-endpoint="/api/v1/research/securities/{{ selected }}/actuals"><label>关联事件<select name="event_key" required>{% for event in data.calendar if event.security_id == selected %}<option value="{{ event.event_key }}">{{ event.title }}</option>{% endfor %}</select></label><label>指标<select name="metric"><option value="eps">EPS</option><option value="revenue">营收</option></select></label><label>实际数值<input name="value" type="number" step="any" required></label><label>财务期间<input name="financial_period" required placeholder="2026Q3"></label><label>原文单位<input name="unit" required placeholder="USD/share 或 USD"></label><label>实际发布时间（含时区）<input name="published_at" required></label><label>官方原文 URL<input name="source_url" type="url" required></label><button class="secondary">保存实际值与出处</button><p role="status"></p></form></details>
 {% for item in research.financial_analysis.metrics %}<article class="social-context-post"><strong>{{ item.concept }} · {{ item.unit }}</strong><p>季度：{{ item.quarter.value if item.quarter.value is not none else item.quarter.reason }} · TTM：{{ item.ttm.value if item.ttm.value is not none else item.ttm.reason }}</p><small>{{ item.source }} · 最近期间 {{ item.latest.period_start or '' }} 至 {{ item.latest.period_end }}</small></article>{% else %}<p>尚无可按期间计算的财务事实。</p>{% endfor %}
-{% for item in research.financial_analysis.surprises %}<p>{{ item.metric }} · {{ item.financial_period }}：{{ item.difference if item.difference is not none else '未知' }} {{ item.unit }} · {{ item.reason or item.status }}</p>{% endfor %}
+{% for item in research.financial_analysis.surprises %}<p>{{ item.metric }} · {{ item.financial_period or '报告期待补' }} · 实际 {{ item.actual }} {{ item.unit or '' }}{% if item.recorded_expectation %} · {{ '发布前存档预期' if item.recorded_expectation.is_pre_release else '发布后记录的预期' }} {{ item.recorded_expectation.value }} {{ item.recorded_expectation.unit }}{% endif %}{% if item.difference is not none %} · 差额 {{ item.difference }}{% endif %} · {{ item.reason or item.status }}</p>{% endfor %}
 {% for gap in research.financial_analysis.gaps %}<p class="muted">{{ gap }}</p>{% endfor %}
 </section>
+{% endblock %}
 <section class="analysis-panel"><h2>宏观实测值与采集修订</h2><p class="muted">首次采集到的旧月份数据不冒充历史发布初值；只有采集后的变更才标记为观察到修订。</p>
 <div class="table-scroll"><table><thead><tr><th>指标 / 期间</th><th>数值</th><th>版本</th><th>当时可知时间</th></tr></thead><tbody>{% for item in research.macro_vintages %}<tr><td>{{ '非农就业总量' if item.series == 'CES0000000001' else '失业率' }} · {{ item.period }}</td><td>{{ item.value }} {{ '千人' if item.unit == 'thousand_people' else '%' }}</td><td>{{ item.metadata_values.version_note }}{% if item.metadata_values.previous_value is not none %} · 前值 {{ item.metadata_values.previous_value }}{% endif %}</td><td><a href="{{ item.source_url }}" target="_blank" rel="noopener noreferrer">{{ item.available_at }} ↗</a></td></tr>{% else %}<tr><td colspan="4">尚未获得官方实测值；来源状态会保留访问失败原因。</td></tr>{% endfor %}</tbody></table></div></section>
 <section class="analysis-panel" id="market"><h2>量价与行业相对表现</h2>
@@ -85,7 +97,8 @@
 {% if market.liquidity %}<p>20 日均量：{{ market.liquidity.average_volume_20 if market.liquidity.average_volume_20 is not none else '未知' }} {{ market.liquidity.volume_unit }} · 量比：{{ market.liquidity.volume_ratio_20 if market.liquidity.volume_ratio_20 is not none else '未知' }} · 年化波动：{{ '%.1f%%'|format(market.annualized_volatility_20_pct) if market.annualized_volatility_20_pct is not none else '未知' }}</p>{% endif %}
 <p class="muted">{{ market.calendar_note }} {{ market.pricing_note }}</p>
 </section>
-<section class="analysis-panel" id="risk"><h2>仓位与风险预算</h2><p>已自动填入起始参数，可直接使用或按需修改。已有设置优先；清空某项并保存可恢复自动填入。比例采用 0–1，例如 5% 填 0.05；成本单位为单边基点（1 基点 = 0.01%）。</p>
+{% block risk scoped %}
+<section class="analysis-panel" id="risk" data-summary-url="/api/v1/research/securities/{{ selected }}/sections/risk"><h2>仓位与风险预算</h2><p>已自动填入起始参数，可直接使用或按需修改。已有设置优先；清空某项并保存可恢复自动填入。比例采用 0–1，例如 5% 填 0.05；成本单位为单边基点（1 基点 = 0.01%）。</p>
 {% if risk.position_review %}{% for alert in risk.position_review.alerts %}<div class="notice"><strong>{{ alert.title }}</strong><p>{{ alert.detail }}</p></div>{% endfor %}{% endif %}
 <p class="muted">标注“默认”的数值是测算假设。真实失效价需明确设置并保存；下跌压力测试随报价更新，不作为退出触发条件。行业仓位和交易单位取自已有资料，缺失项会单独提示。</p>
 {% if risk.stress_test and risk.stress_test.scenario_price is not none %}<div class="notice" data-stress-test><strong>下跌压力测试 · 非退出触发条件</strong><p>参考价 {{ risk.stress_test.reference_price }}，假设下跌 10% 至 {{ risk.stress_test.scenario_price }} {{ risk.stress_test.currency }}。{% if risk.stress_test.estimated_loss is not none %}持仓情景损失 {{ '%.2f'|format(risk.stress_test.estimated_loss) }} {{ risk.stress_test.currency }}。{% endif %}{% if risk.stress_test.loss_pct_of_portfolio is not none %}占组合 {{ '%.2f%%'|format(risk.stress_test.loss_pct_of_portfolio * 100) }}。{% endif %}</p><p class="muted">{{ risk.stress_test.note }}</p></div>{% endif %}
@@ -93,8 +106,8 @@
 {% if broker.active %}<p class="muted" data-holdings-note>{{ broker.note }} 账户：{{ broker.account_label }}。<a href="/watchlist#holdings-panel">更新持仓</a>；以下个人约束仍可编辑。</p>{% endif %}
 {% set portfolio = research.risk_inputs.portfolio %}{% set security_risk = research.risk_inputs.security %}
 {% if broker.active %}<p class="muted" data-cash-source>可用现金取券商已结算现金与可用资金的较小值；任一字段缺失时保持未知，现金余额或融资额度不能替代。请<a href="/watchlist#holdings-panel">同步真实持仓并核对资金缺口</a>；券商持仓与组合资产在此只读。</p>{% endif %}
-<form id="risk-portfolio" class="research-form" data-method="PUT" data-endpoint="/api/v1/research/portfolio"><h3>组合</h3>{% for key,label in [('total_value','总资产'),('available_cash','可用现金')] %}<label>{{ label }}<input name="{{ key }}" type="number" step="any" min="0" value="{{ portfolio.get(key) if portfolio.get(key) is not none else '' }}" {% if broker.active %}disabled{% endif %}></label>{% endfor %}<label>资产币种<input name="currency" placeholder="USD / CNY / HKD" value="{{ portfolio.currency or '' }}" {% if broker.active %}disabled{% endif %}></label><button class="secondary" {% if broker.active %}disabled{% endif %}>保存组合</button><p role="status"></p></form>
-<form id="risk-security" class="research-form" data-risk-defaults="true" data-method="PUT" data-endpoint="/api/v1/research/securities/{{ selected }}/risk"><h3>当前标的</h3>
+<form id="risk-portfolio" class="research-form" data-revision="{{ research.risk_inputs.portfolio_revision }}" data-method="PUT" data-endpoint="/api/v1/research/portfolio"><h3>组合</h3>{% for key,label in [('total_value','总资产'),('available_cash','可用现金')] %}<label>{{ label }}<input name="{{ key }}" type="number" step="any" min="0" value="{{ portfolio.get(key) if portfolio.get(key) is not none else '' }}" {% if broker.active %}disabled{% endif %}></label>{% endfor %}<label>资产币种<input name="currency" placeholder="USD / CNY / HKD" value="{{ portfolio.currency or '' }}" {% if broker.active %}disabled{% endif %}></label><button class="secondary" {% if broker.active %}disabled{% endif %}>保存组合</button><p role="status"></p></form>
+<form id="risk-security" class="research-form" data-revision="{{ research.risk_inputs.security_revision }}" data-risk-defaults="true" data-method="PUT" data-endpoint="/api/v1/research/securities/{{ selected }}/risk"><h3>当前标的</h3>
 {% set field_sources = research.risk_inputs.field_sources %}
 {% for key,label in [('current_weight','当前持仓比例'),('current_quantity','实际持股数量'),('average_cost','平均成本'),('max_weight','单股仓位上限'),('risk_budget_pct','该股最大损失占组合比例'),('stop_price','判断失效价格'),('sector_limit_pct','行业仓位上限'),('sector_current_weight','当前全组合行业仓位'),('lot_size','每手股数'),('max_participation_pct','最多占日均成交量比例'),('fee_bps','单边手续费基点'),('slippage_bps','单边滑点基点')] %}
 {% set readonly = broker.active and key in ['current_weight', 'current_quantity', 'average_cost'] %}
@@ -123,6 +136,7 @@
 {% if buy.blockers or reduce.blockers %}<p class="muted" data-risk-recovery>{% if broker.active %}持仓或券商资金缺口：<a href="/watchlist#holdings-panel">同步真实持仓</a>。{% else %}组合资金缺口：<a href="#risk-portfolio">填写组合资料并保存</a>。{% endif %}行业敞口、持股数量或风险参数缺口：<a href="#risk-security">核对当前标的资料</a>{% if broker.active %}（实际股数、比例与成本仍须通过券商同步）{% endif %}。报价或量能缺口：<a href="#market">查看行情缺口</a>，再使用页面顶部的“刷新已有与官方来源”。</p>{% endif %}
 <p class="muted">{{ risk.note }}</p>
 </section>
+{% endblock %}
 <section class="analysis-panel" id="coverage"><h2>来源覆盖与可用权限</h2>
 <p>{% for status,label in source_status_labels.items() %}{% set count = data.source_health|selectattr('status','equalto',status)|list|length %}{% if count %}<span class="calibration-stat">{{ label }} {{ count }} 项</span>{% endif %}{% endfor %}</p>
 {% if research.refresh_schedule.enabled %}<p class="muted">自动刷新已开启，每 {{ research.refresh_schedule.interval_hours }} 小时检查一次；下次计划：{{ short_time(research.refresh_schedule.next_run_at) }}。任务冲突时会稍后重试。</p>{% else %}<p class="notice">自动刷新未开启。可使用页面顶部的“刷新已有与官方来源”更新资料。</p>{% endif %}
@@ -139,7 +153,7 @@
 {{ claims_panel(all_claims) }}
 <div class="actions"><a href="{{ claims_first_url }}">回到第一页</a>{% if claims_next_url %}<a href="{{ claims_next_url }}">下一页 →</a>{% endif %}</div>
 </section>
-<section class="analysis-panel" id="calibration"><h2>按版本验证方向与风险数量情景</h2><p>同一股票、同一实际收益窗口只保留首次判断，再按版本分组。至少达到 30 个独立窗口和 10 个不同入场日期才展示统计；无足够样本时保留“未知”，模型置信度不显示为胜率。</p><p class="notice" data-counterfactual-scope>方向指标检验事件判断；风险数量情景另与保持原持仓和现金比较。买入上限及风险约束减仓量都不是交易指令或成交记录，情景收益不能替代动作有效性或胜率。固定窗口只模拟入场时一次调整及其费用和滑点，不模拟盘中止损、后续调仓或期末强制卖出。等待或持有与基线相同，不计作成功交易；缺少冻结输入或股数口径不清时明确不可评估。</p><div id="calibration-content"></div><script type="application/json" id="calibration-data">{{ calibration|tojson }}</script><a href="/metrics">查看多空各组的原信号验证对照 →</a></section>
+<section class="analysis-panel" id="calibration"><h2>按版本验证方向与风险数量情景</h2><p>同一股票、同一实际收益窗口只保留首次判断，再按版本分组。至少达到 30 个独立窗口和 10 个不同入场日期才展示统计；无足够样本时保留“未知”，模型置信度不显示为胜率。</p><p class="notice" data-counterfactual-scope>方向指标检验事件判断；风险数量情景另与保持原持仓和现金比较。买入上限及风险约束减仓量都不是交易指令或成交记录，情景收益不能替代动作有效性或胜率。固定窗口只模拟入场时一次调整及其费用和滑点，不模拟盘中止损、后续调仓或期末强制卖出。等待或持有与基线相同，不计作成功交易；缺少冻结输入或股数口径不清时明确不可评估。</p><button type="button" class="secondary" id="load-calibration" data-endpoint="/api/v1/research/calibration">加载历史校准统计</button><p role="status" id="calibration-status"></p><div id="calibration-content"></div><a href="/metrics">查看多空各组的原信号验证对照 →</a></section>
 </div>
 {% endblock %}
 {% block scripts %}<script src="/static/company-research.js?v={{ asset_version }}" defer></script><script src="/static/research.js?v={{ asset_version }}" defer></script>{% endblock %}

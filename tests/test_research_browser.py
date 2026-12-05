@@ -131,6 +131,8 @@ def test_research_form_freezes_recovers_and_keeps_other_drafts(
     from playwright.sync_api import expect
 
     page, state = research_browser
+    requests = []
+    page.on("request", lambda request: requests.append(urlsplit(request.url).path))
     page.goto("http://research.test/research")
     form = page.locator('.research-form[data-endpoint="/api/v1/research/portfolio"]')
     form.locator('[name="total_value"]').fill("123456")
@@ -154,6 +156,41 @@ def test_research_form_freezes_recovers_and_keeps_other_drafts(
     expect(form.locator('[role="status"]')).to_contain_text("已保存并更新")
     expect(other).to_have_value("0.031")
     assert state["saves"] == 3
+    assert requests.count("/research") == 1
+    assert any(path.endswith("/sections/risk") for path in requests)
+    assert "/api/v1/research/calibration" not in requests
+
+
+def test_older_section_response_cannot_replace_a_later_save(
+    research_browser: tuple[Any, dict[str, Any]], decisions_client: TestClient,
+) -> None:
+    from playwright.sync_api import expect
+
+    page, state = research_browser
+    state["mode"] = "success"
+    page.goto(f'http://research.test/research?security_id={state["security_id"]}')
+    delayed = []
+
+    def delay_section(route: Any) -> None:
+        body = decisions_client.get(urlsplit(route.request.url).path).text
+        sequence = len(delayed) + 1
+        delayed.append((route, body.replace('id="risk"', f'id="risk" data-reply="{sequence}"')))
+
+    page.route("**/sections/risk", delay_section)
+    portfolio, stock = page.locator("#risk-portfolio"), page.locator("#risk-security")
+    portfolio.locator('[name="currency"]').fill("USD")
+    with page.expect_request("**/sections/risk"):
+        portfolio.locator("button").click()
+    stock.locator('[name="stop_price"]').fill("81")
+    with page.expect_request("**/sections/risk"):
+        stock.locator("button").click()
+    for route, body in reversed(delayed):
+        route.fulfill(content_type="text/html", body=body)
+    expect(stock.locator('[role="status"]')).to_contain_text("已保存并更新")
+    expect(portfolio.locator('[role="status"]')).to_contain_text("已保存并更新")
+    expect(page.locator("#risk")).to_have_attribute("data-reply", "2")
+    expect(stock.locator('[name="stop_price"]')).to_have_value("81")
+    expect(stock.locator("#risk-note-stop_price")).to_have_attribute("data-source", "manual")
 
 
 def test_claim_conflict_keeps_draft_and_requires_explicit_revision_acknowledgement(
@@ -200,15 +237,24 @@ def test_pe_automatic_refresh_keeps_draft_and_save_recovers_after_errors(
     # The initial provider refresh intentionally remains pending while the user edits.
     root.locator('details summary').click()
     root.locator('[data-override="price"]').fill("123.45")
+    root.locator('[data-basis-field="reporting_currency"]').fill("cny")
+    root.locator('[data-basis-field="quote_share_unit"]').select_option("adr")
+    root.locator('[data-basis-field="adr_ratio"]').fill("2")
     assert len(state["refreshes"]) == 1
     state["refreshes"].pop().fulfill(json={})
     expect(root.locator('#pe-message')).to_contain_text("草稿已保留")
     expect(root.locator('[data-override="price"]')).to_have_value("123.45")
+    expect(root.locator('[data-basis-field="adr_ratio"]')).to_have_value("2")
     root.locator('#save-pe').click()
     expect(root).to_have_attribute('inert', '')
     page.evaluate("document.getElementById('save-pe').click()")
     assert state["saves"] == 1
-    state["pending"].pop().fulfill(status=500, content_type="text/html", body="Unavailable")
+    request = state["pending"].pop()
+    sent = request.request.post_data_json
+    assert sent["basis_scope"] == "all_inputs" and sent["override_basis"]["adr_ratio"] == 2
+    assert sent["override_basis"]["reporting_currency"] == "CNY"
+    assert sent["override_basis"]["quote_share_unit"] == "adr"
+    request.fulfill(status=500, content_type="text/html", body="Unavailable")
     expect(root.locator('#pe-message')).to_contain_text('HTTP 500')
     expect(root.locator('[data-override="price"]')).to_have_value('123.45')
     state["mode"] = 'network'
@@ -380,14 +426,18 @@ def test_calibration_shows_friendly_freshness_and_evaluation_versions(
     from playwright.sync_api import expect
 
     page, _state = research_browser
-    page.set_content('''<div id="calibration-content"></div>
+    page.set_content('''<button id="load-calibration"></button><p id="calibration-status"></p>
+      <div id="calibration-content"></div>
       <script type="application/json" id="calibration-data">{"groups":[
         {"freshness_rule_version":"exchange-close-sessions-v1",
          "evaluation_version":"dated-history-v2"},
         {"freshness_rule_version":"weekday-sessions-v1"}
       ]}</script>''')
     script = Path(__file__).parents[1] / "src/trade_news_analysis/static/research.js"
+    page.evaluate("""window.RunPoller = {request: async () =>
+      JSON.parse(document.getElementById("calibration-data").textContent)}""")
     page.add_script_tag(content=script.read_text())
+    page.locator("#load-calibration").click()
     expect(page.locator("#calibration-content")).to_contain_text("新鲜度规则：交易所收盘时效 v1")
     expect(page.locator("#calibration-content")).to_contain_text("新鲜度规则：历史工作日时效 v1")
     expect(page.locator("#calibration-content")).to_contain_text("评估口径：实际历史窗口 v2")
@@ -399,7 +449,8 @@ def test_calibration_displays_counterfactual_scope_and_auditable_samples(
     from playwright.sync_api import expect
 
     page, _state = research_browser
-    page.set_content('''<div id="calibration-content"></div>
+    page.set_content('''<button id="load-calibration"></button><p id="calibration-status"></p>
+      <div id="calibration-content"></div>
       <script type="application/json" id="calibration-data">{
         "action_counterfactual": {
           "recording_version": "risk-capacity-scenarios-v1",
@@ -423,7 +474,10 @@ def test_calibration_displays_counterfactual_scope_and_auditable_samples(
         }
       }</script>''')
     script = Path(__file__).parents[1] / "src/trade_news_analysis/static/research.js"
+    page.evaluate("""window.RunPoller = {request: async () =>
+      JSON.parse(document.getElementById("calibration-data").textContent)}""")
     page.add_script_tag(content=script.read_text())
+    page.locator("#load-calibration").click()
     panel = page.locator("#calibration-content details").first
     expect(panel.locator("summary")).to_have_text("动作与维持持仓的情景对照")
     panel.locator("summary").click()

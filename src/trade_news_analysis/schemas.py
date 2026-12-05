@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -14,7 +14,15 @@ XAccountType = Literal["commentator", "company", "regulator", "media"]
 XPostDecisionValue = Literal["promote", "context", "ignore"]
 
 
-class HorizonImpact(BaseModel):
+class FinancialAnchors(BaseModel):
+    affected_line_item: str | None = Field(default=None, max_length=300)
+    exposure_basis: str | None = Field(default=None, max_length=500)
+    applicable_period: str | None = Field(default=None, max_length=160)
+    falsification_trigger: str | None = Field(default=None, max_length=500)
+    missing_key_variable: str | None = Field(default=None, max_length=300)
+
+
+class HorizonImpact(FinancialAnchors):
     direction: Direction
     confidence: float = Field(ge=0, le=1)
     reason: str = Field(min_length=1, max_length=1000)
@@ -104,7 +112,7 @@ class XPostDecision(BaseModel):
     event_id: int | None = Field(default=None, gt=0)
 
 
-class ImpactPayload(BaseModel):
+class ImpactPayload(FinancialAnchors):
     impacts: dict[Literal["1", "5", "20"], HorizonImpact]
     demand_certainty: float = Field(ge=0, le=5)
     transmission_clarity: float = Field(ge=0, le=5)
@@ -167,7 +175,19 @@ class WatchlistInput(BaseModel):
 
 
 class WatchlistReplace(BaseModel):
+    expected_revision: int | None = Field(default=None, ge=0)
     items: list[WatchlistInput] = Field(max_length=500)
+
+
+class HKFinancialReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    period_start: date
+    period_end: date
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    revenue: float | None = None
+    net_income: float | None = None
+    operating_cash_flow: float | None = None
+    diluted_shares: float | None = Field(default=None, gt=0)
 
 
 class PEForecastAssumption(BaseModel):
@@ -211,13 +231,16 @@ class PEValuationBasis:
     fx_rate: float | None = None  # Quote currency per unit of reporting currency.
     fx_date: str | None = None
     fx_source: str | None = None
+    basis_note: str | None = None
 
 
 class PEAnalysisUpdate(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
+    expected_revision: int | None = Field(default=None, ge=0)
     overrides: PEAnalysisOverrides = Field(default_factory=PEAnalysisOverrides)
     override_basis: PEValuationBasis | None = None
+    basis_scope: Literal["manual_inputs", "all_inputs"] | None = None
     assumptions: list[PEForecastAssumption] = Field(min_length=4, max_length=4)
 
     @field_validator("assumptions")

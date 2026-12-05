@@ -6,6 +6,7 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
@@ -262,3 +263,31 @@ def test_company_profile_write_requires_an_existing_watchlist_security(
     assert decisions_client.post(f"{PREFIX}/{identifier}/company/observations").status_code == 409
     assert decisions_client.get(f"{PREFIX}/999999/company").status_code == 404
     assert counts(session_factory) == (0, 0, 0, 0, 0)
+
+
+def test_operating_comparison_visible_during_event_coverage_gap(
+    decisions_client: TestClient, researched_company: int,
+) -> None:
+    security = decisions_client.get(f"/api/v1/securities/{researched_company}").json()
+    coverage = security["analysis_coverage"]
+    assert coverage["status"] == "missing_snapshot" and coverage["last_effective_at"] is None
+    home = BeautifulSoup(decisions_client.get("/").text, "html.parser")
+    card = home.select_one(f'.signal-card a[href="/securities/{researched_company}"]').find_parent(
+        "article")
+    for details in card.select("details"):
+        details.decompose()
+    assert "2026-09-30" in card.get_text() and "+20.0%" in card.get_text()
+    assert "缺覆盖 · 缺 5 日快照" in card.get_text() and "下一观察点" in card.get_text()
+    assert "最近一次有效分析 暂无记录" in card.get_text()
+    assert "持仓风险" in home.select_one("#holding-risks").text
+    watch = BeautifulSoup(decisions_client.get("/watchlist").text, "html.parser")
+    link = watch.select_one(f'a[href="/securities/{researched_company}#company-research"]')
+    row = link.find_parent("tr")
+    assert "+20.0%" in row.text
+    assert "缺覆盖" in row.text
+    assert security["company_research"]["comparison_evidence_at"][:10] in row.text
+    assert row.select_one('[data-field="holding_status"]') and row.select_one('.remove')
+    page = decisions_client.get(f"/securities/{researched_company}").text
+    assert page.index('id="company-research"') < page.index('id="decision"') < page.index(
+        'id="daily-bars"') < page.index('id="bollinger-reference"')
+    assert "行情截止日" in page and "反向证据" in page

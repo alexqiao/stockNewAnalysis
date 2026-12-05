@@ -33,7 +33,12 @@ from .normalization import (
     parse_datetime,
     title_similarity,
 )
-from .providers import SecurityMasterProvider, SecurityRecord, build_security_master_provider
+from .providers import (
+    SecurityMasterProvider,
+    SecurityRecord,
+    build_security_master_provider,
+    hk_stock_code,
+)
 from .semantic import SemanticTitleMatcher, SentenceTransformerTitleMatcher
 from .sources import NewsSource, build_default_sources
 
@@ -146,10 +151,14 @@ class IngestionService:
             )
         )
         if security is None:
+            symbols = {record.symbol}
+            if record.market == "HK" and (code := hk_stock_code(record.symbol)) is not None:
+                symbols.update(f"{code:0{width}d}{suffix}" for width in range(1, 6)
+                               for suffix in ("", ".HK"))
             symbol_matches = session.scalars(
                 select(Security).where(
                     Security.market == record.market,
-                    Security.symbol == record.symbol,
+                    Security.symbol.in_(symbols),
                 )
             ).all()
             security = symbol_matches[0] if len(symbol_matches) == 1 else None
@@ -266,6 +275,9 @@ class IngestionService:
         created = article is None
         article_changed = False
         if article is not None:
+            old_hints = article.raw_data.get("issuer_hints", [])
+            hints = [*old_hints, *(hint for hint in item.raw_data.get("issuer_hints", [])
+                                   if hint not in old_hints)]
             title = item.title or article.title
             summary = item.summary or article.summary
             source_changed = bool(item.source and item.source != article.source)
@@ -279,7 +291,7 @@ class IngestionService:
             article_changed = bool(
                 not same_news_text(title, article.title)
                 or not same_news_text(summary, article.summary)
-                or source_changed or published_changed or url_changed
+                or source_changed or published_changed or url_changed or hints != old_hints
             )
             if item.source == BLS_EMPLOYMENT_SOURCE:
                 article_changed = any(
@@ -301,7 +313,7 @@ class IngestionService:
                     article.fetched_at = item.fetched_at
                 if url_changed:
                     article.canonical_url = item.url
-                article.raw_data = item.raw_data
+                article.raw_data = {**item.raw_data, **({"issuer_hints": hints} if hints else {})}
         if article is None:
             article = Article(
                 fingerprint=item.fingerprint,

@@ -1,5 +1,5 @@
-{% extends "base.html" %}
-{% from "_decision.html" import decision, social_context %}
+{% extends "_section.html" if section else "base.html" %}
+{% from "_decision.html" import decision, financial_anchors, social_context %}
 {% from "_company_research.html" import company_panel %}
 {% block title %}{{ security.name }} · 股票事件研究{% endblock %}
 {% block content %}
@@ -13,6 +13,29 @@
 </section>
 {{ company_panel(security.company_research, security.id, editable=security.watchlisted) }}
 {% if security.reanalysis_events %}<details class="notice"><summary>事件重评状态（仅最近 7 天报道）</summary><ul>{% for item in security.reanalysis_events %}<li><a href="/events/{{ item.id }}">{{ item.title }}</a> · {{ item.reason }} · {{ item.status_label }}{% if item.analysis_refresh.published_at %}（最近可用报道：{{ item.analysis_refresh.published_at }}）{% endif %}</li>{% endfor %}</ul><a href="/research?security_id={{ security.id }}#facts">补充原文与核验依据 →</a></details>{% endif %}
+<section class="analysis-panel" id="decision">
+  <div class="panel-heading"><h2>短期事件与执行条件 · {{ horizon }} 日</h2><a href="/watchlist">更新持仓</a></div>
+  {% set cover = security.analysis_coverage %}
+  <p><b>事件方向</b> · {{ cover.label }} · {% if not cover.recent_effective_impacts %}近 7 天报道暂无有效分析（缺覆盖） · {% endif %}最近一次有效分析 {{ (cover.last_effective_at|string)[:10] if cover.last_effective_at else '暂无记录' }}</p>
+  {% set bearish = security.signal and security.signal.direction == 'bearish' %}
+  {% set supporting = cover.strongest_by_direction.get('bearish' if bearish else 'bullish') %}
+  {% set opposing = cover.strongest_by_direction.get('bullish' if bearish else 'bearish') %}
+  <p><b>{{ '最强偏多依据' if security.signal and security.signal.direction == 'neutral' else '最强依据' }}</b> · {% if supporting %}<a href="/events/{{ supporting.event_id }}">{{ supporting.title }}</a> {{ supporting.thesis }}{% else %}暂无对应方向的证据{% endif %}</p>
+  <p><b>反向证据</b> · {% if opposing %}<a href="/events/{{ opposing.event_id }}">{{ opposing.title }}</a> {{ opposing.thesis }}{% else %}暂无已确认的反向事件{% endif %}</p>
+  {% if not supporting and cover.strongest_by_direction.get('neutral') %}{% set neutral = cover.strongest_by_direction.neutral %}<p><b>中性事件依据</b> · <a href="/events/{{ neutral.event_id }}">{{ neutral.title }}</a> {{ neutral.thesis }}</p>{% endif %}
+  {% if supporting and supporting.falsifiers %}<p><b>待验证的反证条件</b> · {{ supporting.falsifiers[0] }}</p>{% endif %}
+  {{ decision(security.judgment, security.id, security.signal, security.pe_analysis, coverage=cover) }}
+  {% if security.invalidated_horizons %}<p class="notice">{{ security.invalidated_horizons|join('、') }} 日原信号包含已撤销证据，已暂停使用，等待当前有效证据形成新判断。</p>{% endif %}
+</section>
+<div class="horizon-grid">
+{% for horizon in [1, 5, 20] %}{% set signal = security.signals[horizon|string] %}
+  <div class="horizon {{ signal.direction if signal else 'neutral' }}">
+    <strong>{{ horizon }} 个交易日</strong>
+    <a href="/securities/{{ security.id }}?horizon={{ horizon }}"><strong>{{ security.judgments[horizon|string].strategy.execution.next_action }}</strong></a>
+    {% if security.coverage_by_horizon[horizon|string].status != 'covered' %}<span>{{ security.coverage_by_horizon[horizon|string].label }}</span>{% elif signal %}<span>{{ security.coverage_by_horizon[horizon|string].label }} · 决策分 {{ "%.1f"|format(signal.decision_score) }}</span><p>研究分 {{ "%.1f"|format(signal.research_score) }} · 置信度 {{ "%.0f"|format(signal.confidence * 100) }}% · 冲突度 {{ "%.0f"|format(signal.conflict * 100) }}%</p>{% else %}<span>尚无信号</span>{% endif %}
+  </div>
+{% endfor %}
+</div>
 {% if security.market in ["US", "HK"] %}
 <section class="analysis-panel daily-bars-panel" id="daily-bars" data-security-id="{{ security.id }}" aria-labelledby="daily-bars-title">
   <div class="panel-heading">
@@ -35,7 +58,7 @@
     <span>中轨 <span data-bollinger-value="middle">—</span></span>
     <span>下轨 <span data-bollinger-value="lower">—</span></span>
   </div>
-  <p id="daily-bars-meta" class="muted daily-bars-meta">正在读取本地日线…</p>
+  <p id="daily-bars-meta" class="muted daily-bars-meta">行情截止日 {{ chart_cutoff or '暂无本地日线' }}</p>
   <p id="daily-bars-status" class="daily-bars-status" role="status" aria-live="polite">正在加载行情…</p>
   <p id="daily-bars-adjustment-note" class="notice hidden"></p>
   <div id="daily-bars-quote" class="daily-bars-quote" aria-label="所选交易日行情">日线仅包含已收盘交易日。</div>
@@ -46,9 +69,9 @@
 </section>
 <section class="analysis-panel bollinger-reference" id="bollinger-reference" data-security-id="{{ security.id }}" aria-labelledby="bollinger-reference-title">
   <div class="panel-heading"><div><p class="eyebrow">DAILY CONDITIONS</p><h2 id="bollinger-reference-title">布林带操作参考</h2></div><span class="tag">仅使用已收盘日线</span></div>
-  <p class="muted">核对中轨回踩与止损条件，供研究参考。新闻、估值与其他风险请结合下方综合行动判断。</p>
+  <p class="muted">核对中轨回踩与止损条件，供研究参考。新闻、估值与其他风险请结合上方综合行动判断。</p>
   <p id="bollinger-reference-status" role="status" aria-live="polite">正在读取本地行情并计算条件…</p>
-  <p id="bollinger-reference-meta" class="muted"></p>
+  <p id="bollinger-reference-meta" class="muted">行情截止日 {{ chart_cutoff or '暂无本地日线' }}</p>
   <div id="bollinger-reference-results" class="hidden">
     <div class="bollinger-reference-action" id="bollinger-reference-action"><strong id="bollinger-reference-label">—</strong><p id="bollinger-reference-reason"></p></div>
     <p id="bollinger-reference-technical" class="muted hidden"></p>
@@ -83,20 +106,6 @@
   </form>
 </section>
 {% endif %}
-<section class="analysis-panel" id="decision">
-  <div class="panel-heading"><h2>短期事件与执行条件 · {{ horizon }} 日</h2><a href="/watchlist">更新持仓</a></div>
-  {{ decision(security.judgment, security.id, security.signal, security.pe_analysis) }}
-  {% if security.invalidated_horizons %}<p class="notice">{{ security.invalidated_horizons|join('、') }} 日原信号包含已撤销证据，已暂停使用，等待当前有效证据形成新判断。</p>{% endif %}
-</section>
-<div class="horizon-grid">
-{% for horizon in [1, 5, 20] %}{% set signal = security.signals[horizon|string] %}
-  <div class="horizon {{ signal.direction if signal else 'neutral' }}">
-    <strong>{{ horizon }} 个交易日</strong>
-    <a href="/securities/{{ security.id }}?horizon={{ horizon }}"><strong>{{ security.judgments[horizon|string].strategy.execution.next_action }}</strong></a>
-    {% if signal %}<span>{{ signal.direction }} · 决策分 {{ "%.1f"|format(signal.decision_score) }}</span><p>研究分 {{ "%.1f"|format(signal.research_score) }} · 置信度 {{ "%.0f"|format(signal.confidence * 100) }}% · 冲突度 {{ "%.0f"|format(signal.conflict * 100) }}%</p>{% else %}<span>尚无信号</span>{% endif %}
-  </div>
-{% endfor %}
-</div>
 <section class="analysis-panel"><h2>需要验证的事件条件</h2>
 <p class="muted">这里的“预计事件”指订单签约、产品交付、财报发布等可能改变公司经营判断的事情。核对它是否按时发生、结果是否支持原假设；发生本身不保证股价上涨。</p>
 {% for check in security.event_checks %}<article class="social-context-post">
@@ -109,7 +118,8 @@
 </article>{% else %}<p class="muted">尚无当前周期有效的事件条件。</p>{% endfor %}
 </section>
 <section class="analysis-panel" id="social-context">{{ social_context(security.social) }}</section>
-<section class="analysis-panel" id="pe-analysis"{% if pe_analysis %} data-endpoint="/api/v1/securities/{{ security.id }}/pe-analysis" data-refresh-recommended="{{ 'true' if pe_analysis.refresh_recommended else 'false' }}"{% endif %}>
+{% block pe scoped %}
+<section class="analysis-panel" id="pe-analysis"{% if pe_analysis %} data-endpoint="/api/v1/securities/{{ security.id }}/pe-analysis" data-revision="{{ pe_analysis.revision }}" data-refresh-recommended="{{ 'true' if pe_analysis.refresh_recommended else 'false' }}"{% endif %}>
   <div class="panel-heading">
     <div><p class="eyebrow">PE VALUATION</p><h2>四年 PE 估值</h2></div>
     {% if pe_analysis %}<div class="actions"><button type="button" id="refresh-pe" class="secondary">刷新基础数据</button><button type="button" id="save-pe" class="primary">保存并重算</button></div>{% endif %}
@@ -127,7 +137,7 @@
       <div><span>市值（仅展示）</span><strong>{% if pe_analysis.source_data.market_cap is not none %}{{ "%.2f"|format(pe_analysis.source_data.market_cap / 1000000000) }} B{% else %}—{% endif %}</strong></div>
       {% set share_labels = {'current_outstanding':'当前发行在外股数', 'weighted_average_diluted':'历史稀释加权平均股数', 'weighted_average_basic':'历史基本加权平均股数'} %}
       <div><span>{{ share_labels.get(pe_analysis.valuation_basis.share_count_type, '股数口径未知') }}</span><strong>{% if pe_analysis.effective_inputs.shares_outstanding.value is not none %}{{ "{:,.0f}".format(pe_analysis.effective_inputs.shares_outstanding.value) }}{% else %}—{% endif %}</strong></div>
-      <div><span>最近刷新</span><strong>{{ pe_analysis.source.fetched_at or "尚未刷新" }}</strong></div>
+      <div><span>最近刷新尝试</span><strong>{{ pe_analysis.source.attempted_at or "尚未刷新" }}</strong></div>
     </div>
     <p class="muted" data-valuation-price-source>估值比较价来自 {{ pe_analysis.summary.price_source or '未知来源' }} · {{ pe_analysis.summary.price_as_of or '时点未知' }}。{% if pe_analysis.summary.price_provenance == 'market' %}已使用有效的当前行情；原财务数据中的价格仍保留在历史来源中。{% endif %}</p>
     <div class="valuation-verdict {{ pe_analysis.valuation.status }}">
@@ -146,8 +156,10 @@
       <p>{{ pe_analysis.valuation.reason }}</p>
       <p class="muted">结论表示当前价格相对所示年度盈利情景和 PE 区间偏高或偏低；缺少目标日期时不代表未来一年的收益判断。</p>
     </div>
-    {% set input_basis = pe_analysis.override_basis or pe_analysis.source_basis %}
-    <details class="pe-overrides" data-basis="{{ input_basis|tojson|forceescape }}">
+    {% set input_basis = pe_analysis.valuation_basis %}
+    {% set manual = pe_analysis.override_basis %}
+    {% set auto = pe_analysis.confirmed_source_basis %}
+    <details class="pe-overrides" data-basis="{{ (manual or auto)|tojson|forceescape }}" data-scope="{{ pe_analysis.basis_scope }}">
       <summary>人工覆盖基础数据（留空即使用自动值）</summary>
       <p class="muted">报价按 {{ security.currency }} 每份交易证券填写。财报币种为 {{ input_basis.reporting_currency or '未知' }}，金额采用{{ {'units':'原币单位', 'thousands':'千原币单位', 'millions':'百万原币单位'}.get(input_basis.amount_unit, '未知单位') }}。净利润取普通股股东应占金额。</p>
       <div class="pe-input-grid">
@@ -156,6 +168,31 @@
         <label>{{ share_labels.get(input_basis.share_count_type, '股数口径未知') }}<input data-override="shares_outstanding" type="number" min="0" step="1" value="{{ pe_analysis.overrides.shares_outstanding or '' }}"></label>
         <label>基准营收<input data-override="revenue" type="number" min="0" step="1" value="{{ pe_analysis.overrides.revenue or '' }}"></label>
         <label>基准净利润<input data-override="net_income" type="number" step="1" value="{{ pe_analysis.overrides.net_income if pe_analysis.overrides.net_income is not none else '' }}"></label>
+      </div>
+      <h3>估值口径</h3>
+      <p class="muted">按原始财报和交易证券核对。手工填写的口径适用于本页采用的基础数值，留空使用来源资料。</p>
+      <div class="pe-input-grid">
+      {% for key,label in [('reporting_currency','财报币种'), ('quote_currency','报价币种')] %}
+        <label>{{ label }}<input data-basis-field="{{ key }}" maxlength="3" pattern="[A-Za-z]{3}" placeholder="{{ auto.get(key) or '如 USD' }}" value="{{ manual.get(key) or '' }}"></label>
+      {% endfor %}
+      {% for key,label,choices in [
+        ('amount_unit','财报金额单位',[('units','原币单位'),('thousands','千'),('millions','百万')]),
+        ('net_income_basis','净利润归属',[('common_stockholders','普通股股东应占'),('unknown','归属待核实')]),
+        ('share_count_type','股数类型',[('current_outstanding','当前发行在外股数'),('weighted_average_diluted','稀释加权平均股数'),('weighted_average_basic','基本加权平均股数')]),
+        ('share_count_unit','股数单位',[('ordinary','普通股'),('adr_equivalent','ADR 等价份数')]),
+        ('quote_share_unit','报价股份类型',[('ordinary','普通股'),('adr','ADR')])
+      ] %}
+        <label>{{ label }}<select data-basis-field="{{ key }}"><option value="">自动 · {{ dict(choices).get(auto.get(key), '未知') }}</option>{% for value,text in choices %}<option value="{{ value }}" {% if manual.get(key) == value %}selected{% endif %}>{{ text }}</option>{% endfor %}</select></label>
+      {% endfor %}
+      {% for key,label in [('adr_ratio','每份 ADR 代表的普通股数'), ('fx_rate','汇率（1 财报币种折合的报价币种金额）')] %}
+        <label>{{ label }}<input data-basis-field="{{ key }}" type="number" min="0" step="any" placeholder="{{ auto.get(key) or '待填写' }}" value="{{ manual.get(key) or '' }}"></label>
+      {% endfor %}
+      {% for key,label in [('financial_period_end','财报截止日'), ('share_count_as_of','股数日期'), ('fx_date','汇率日期')] %}
+        <label>{{ label }}<input data-basis-field="{{ key }}" type="date" value="{{ manual.get(key) or '' }}"><small>自动 · {{ auto.get(key) or '未知' }}</small></label>
+      {% endfor %}
+      {% for key,label in [('fx_source','汇率来源'), ('basis_note','口径说明或出处')] %}
+        <label>{{ label }}<input data-basis-field="{{ key }}" value="{{ manual.get(key) or '' }}" placeholder="{{ auto.get(key) or '' }}"></label>
+      {% endfor %}
       </div>
       <button type="button" id="clear-pe-overrides" class="secondary">清除全部人工覆盖</button>
     </details>
@@ -197,11 +234,12 @@
     <ul class="muted model-notes">{% for note in pe_analysis.model_notes %}<li>{{ note }}</li>{% endfor %}</ul>
   {% endif %}
 </section>
+{% endblock %}
 <section class="analysis-panel">
   <h2>支持与反对事件</h2>
   {% for impact in security.impacts %}
   <article class="impact-row">
-    <div><a href="/events/{{ impact.event_id }}"><strong>{{ impact.event_title }}</strong></a><p>{{ impact.thesis }}</p></div>
+    <div><a href="/events/{{ impact.event_id }}"><strong>{{ impact.event_title }}</strong></a><p>{{ impact.thesis }}</p>{{ financial_anchors(impact.impacts.get(horizon|string)) }}</div>
     <div><span class="score compact">{{ "%.1f"|format(impact.execution_score) if impact.execution_score is not none else '未知' }}</span><p>证据执行基础分 / 80 · 研究分 {{ "%.1f"|format(impact.research_score) if impact.research_score is not none else '未知' }} / 100</p><p>产业链 {{ impact.chain_level }} 阶</p></div>
   </article>
   {% else %}<div class="empty">尚无已验证事件影响。</div>{% endfor %}

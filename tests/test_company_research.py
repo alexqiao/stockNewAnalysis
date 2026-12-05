@@ -113,6 +113,7 @@ def test_loss_comparison_reports_amount_changes_without_misleading_growth(
     assert comparison["change_pct"] is None
     assert comparison["change"] == current + 20
     assert comparison["signal"] == signal
+    assert "基期非正" in state["fundamentals"]["summary"]
     if current <= 0:
         assert state["valuation"]["status"] == "not_applicable"
         assert state["valuation"]["pe"] is None
@@ -365,6 +366,19 @@ def test_more_recent_annual_period_takes_precedence_over_old_quarter(session: Se
     state = read_company_research(session, security, now=NOW, pe={"status": "ready"})
     assert "2025-12-31 的年度净利润同比 +100.0%" in state["fundamentals"]["summary"]
     assert state["valuation"]["status"] == "ready"
+
+
+def test_full_coverage_marks_cross_period_and_shows_denominator(session: Session) -> None:
+    security = company(session)
+    for key in ("revenue", "net_income", "diluted_shares", "operating_cash_flow"):
+        start, end = ("01-01", "03-31") if key == "operating_cash_flow" else ("07-01", "09-30")
+        for year, value in [(2025, 1), (2026, 100)]:
+            add_fact(session, security, key, f"{year}-{start}", f"{year}-{end}", value)
+    result = read_company_research(session, security, now=NOW)["fundamentals"]
+    assert result["period_alignment"]["cross_period"]
+    for text in ("4/4，跨期", "经营现金流 2026-03-31", "收入 2026-09-30", "+9900.0%",
+                 "本期 100.00 USD", "基数 1.00 USD", "小基数"):
+        assert text in result["summary"]
 
 
 def test_snapshot_captures_restatement_and_same_latest_inputs_are_idempotent(

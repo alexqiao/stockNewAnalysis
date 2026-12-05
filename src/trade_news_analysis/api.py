@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import fields
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse
-from sqlalchemy import Engine, case, delete, func, or_, select, update
-from sqlalchemy.orm import Session, selectinload
+from fastapi.responses import HTMLResponse, Response
+from sqlalchemy import Engine, and_, case, delete, func, or_, select, update
+from sqlalchemy.orm import Session, contains_eager, selectinload
+from sqlalchemy.sql.elements import ColumnElement
 
 from .config import OPPORTUNITY_ASSET_SYMBOLS, Settings
+from .daily_bar_models import DailyBar
 from .daily_bars_api import queue_daily_bar_refresh
 from .models import (
     Article,
@@ -27,10 +30,12 @@ from .models import (
     SourceHealth,
     Theme,
     Watchlist,
+    WatchlistRevision,
     XAccount,
     XPost,
 )
 from .schemas import (
+    FinancialAnchors,
     PEAnalysisUpdate,
     RunResponse,
     WatchlistInput,
@@ -40,12 +45,19 @@ from .schemas import (
     XPostDecision,
 )
 from .services import opportunities as opportunity_service
-from .services.analysis_window import NewsWindow, batch_news_window
+from .services.analysis import AnalysisFunnel
+from .services.analysis_window import (
+    NewsWindow,
+    batch_news_window,
+    latest_recent_news_time,
+    recent_news_predicate,
+)
 from .services.calendar_context import add_calendar_tasks
 from .services.company_research import read_company_research_batch
 from .services.coordinator import PipelineBusyError, PipelineCoordinator
 from .services.decision_policy import build_decision_layers, extend_action_plan
 from .services.event_reaction import event_price_reaction
+from .services.event_selection import select_event_checks
 from .services.evidence import assess_event
 from .services.holdings import HOLDINGS_LOCK, effective_facts, read_holdings
 from .services.judgment import build_watchlist_judgment
@@ -59,12 +71,13 @@ from .services.pe_analysis import (
     get_or_create_profile,
     record_refresh_error,
 )
-from .services.providers import lookup_security_record
+from .services.providers import lookup_security_record, market_symbol_key
 from .services.research_inputs import load_research_inputs
 from .services.research_quality import company_data_quality
 from .services.research_workflow import read_action_plan
 from .services.risk import build_risk_plan, get_risk_inputs
 from .services.scoring import DIRECTION_SIGN, event_is_available
+from .services.settings_revisions import SettingsConflict, claim_settings, watchlist_revision
 from .services.social_context import batch_social_context, collection_status
 from .services.source_health import describe_source
 from .workflow_models import XClaim
@@ -122,6 +135,10 @@ def _normalized_symbol(value: str) -> str:
 def _security_matches_exactly(security: Security, value: str) -> bool:
     expected = value.strip().casefold()
     if security.symbol.casefold() == expected or security.name.casefold() == expected:
+        return True
+    if security.market == "HK" and (
+        market_symbol_key(security.symbol, "HK") == market_symbol_key(value, "HK")
+    ):
         return True
     if "." not in value and _normalized_symbol(security.symbol) == _normalized_symbol(value):
         return True
@@ -472,6 +489,33 @@ def _research_context(
     )
 
 
+def _event_coverage(
+    signal: dict[str, Any] | None, checks: list[dict[str, Any]], horizon: int,
+    now: datetime, market: str, *, withdrawn: bool, has_recent_analysis: bool,
+) -> dict[str, Any]:
+    ranked = select_event_checks(signal, checks, horizon=horizon, now=now, market_name=market)
+    sides = {}
+    for check in ranked:
+        side = check["directions"].get(str(horizon), "neutral")
+        if side not in sides:
+            sides[side] = {"event_id": check["event_id"], "title": check["title"],
+                           "thesis": check["thesis"], "falsifiers": check["falsifiers"]}
+    if withdrawn:
+        status, label = "withdrawn", "缺覆盖 · 快照依据已撤回"
+    elif not signal:
+        status, label = "missing_snapshot", f"缺覆盖 · 缺 {horizon} 日快照"
+    elif not ranked or not has_recent_analysis:
+        status, label = "no_recent_evidence", "缺覆盖 · 暂无近期分析依据"
+    else:
+        status = "covered"
+        label = {"bullish": "偏多", "bearish": "偏空", "neutral": (
+            "中性 · 多空证据并存" if "bullish" in sides and "bearish" in sides
+            else "中性 · 已有证据，方向尚不明确"
+        )}[signal["direction"]]
+    return {"status": status, "label": label, "evidence_count": len(ranked),
+            "strongest_by_direction": sides}
+
+
 def build_research_context(
     session: Session,
     settings: Settings,
@@ -493,19 +537,19 @@ def build_research_context(
             security_id: effective_facts(broker_holdings, security_id)["holding_status"]
             for security_id in ids
         }
-    impacts = session.scalars(
-        select(EventSecurityImpact)
-        .where(
-            EventSecurityImpact.security_id.in_(ids),
-            EventSecurityImpact.is_current.is_(True),
-            EventSecurityImpact.status == "complete",
-        )
-        .options(selectinload(EventSecurityImpact.event))
+    impact_rows = session.execute(
+        select(EventSecurityImpact, recent_news_predicate(now)).join(EventSecurityImpact.event)
+        .where(EventSecurityImpact.security_id.in_(ids), EventSecurityImpact.is_current.is_(True),
+               EventSecurityImpact.status == "complete")
+        .options(contains_eager(EventSecurityImpact.event))
     ).all()
+    impacts = [item for item, _ in impact_rows]
     current: dict[int, dict[int, EventSecurityImpact]] = defaultdict(dict)
-    for item in impacts:
+    recent_counts: dict[int, int] = defaultdict(int)
+    for item, recent in impact_rows:
         if event_is_available(item.event, now):
             current[item.security_id][item.event_id] = item
+            recent_counts[item.security_id] += int(recent)
     inputs = load_research_inputs(session, securities, impacts, broker_holdings, now)
     from .services.proof_verification import batch_event_proofs
 
@@ -551,10 +595,14 @@ def build_research_context(
                 "status": item.event.status,
                 "occurred_at": item.event.first_disclosed_at or item.event.occurred_at,
                 "first_disclosed_at": item.event.first_disclosed_at,
-                "fact_time_verified": item.event.fact_time_verified,
+                "fact_time_verified": item.event.fact_time_verified, "thesis": item.thesis,
                 "catalysts": item.catalysts, "risks": item.risks,
                 "falsifiers": item.falsifiers, "missing_proof": item.event.missing_proof,
                 "proof_verification": proof_checks.get(event_id),
+                "financial_anchors": {
+                    h: {key: view[key] for key in FinancialAnchors.model_fields if view.get(key)}
+                    for h, view in (item.impacts or {}).items() if isinstance(view, dict)
+                },
                 "directions": {
                     str(h): value.get("direction", "neutral")
                     for h, value in (item.impacts or {}).items() if isinstance(value, dict)
@@ -606,11 +654,24 @@ def build_research_context(
             )
         selected = signals[str(horizon)]
         evidence_ids = selected["evidence_event_ids"] if selected else []
+        coverage = {
+            str(h): _event_coverage(
+                signals[str(h)], list(checks.values()), h, now, security.market,
+                withdrawn=h in invalidated, has_recent_analysis=bool(recent_counts[security.id]),
+            ) for h in sorted(VALID_HORIZONS)
+        }
         result[security.id] = {
             "holding_status": holdings.get(security.id, "unknown"),
             "holdings_source": risk_plans[str(horizon)]["inputs"]["holdings_source"],
             "pe_analysis": pe,
             "company_research": companies[security.id],
+            "analysis_coverage": {
+                **coverage[str(horizon)], "recent_effective_impacts": recent_counts[security.id],
+                "last_effective_at": max(
+                    (item.created_at for item in current[security.id].values()), default=None,
+                ),
+            },
+            "coverage_by_horizon": coverage,
             "signals": signals,
             "signal": selected,
             "judgments": judgments,
@@ -987,13 +1048,29 @@ def get_pe_analysis(security_id: int, request: Request) -> dict[str, Any]:
         )
 
 
+@api_router.get("/securities/{security_id}/pe-analysis/section", response_class=HTMLResponse)
+def pe_section(security_id: int, request: Request) -> HTMLResponse:
+    pe = get_pe_analysis(security_id, request)
+    return request.app.state.templates.TemplateResponse(
+        request=request, name="security.html",
+        context={"section": "pe", "security": {**pe["security"], "watchlisted": True},
+                 "pe_analysis": pe},
+    )
+
+
 @api_router.put("/securities/{security_id}/pe-analysis")
 def update_pe_analysis(
     security_id: int, payload: PEAnalysisUpdate, request: Request
 ) -> dict[str, Any]:
     with _session(request) as session:
         security = _require_watchlisted_security(session, security_id)
-        profile = get_or_create_profile(session, security)
+        try:
+            profile = get_or_create_profile(session, security, payload.expected_revision)
+        except SettingsConflict as exc:
+            latest = analysis_response(security, security.pe_analysis_profile)
+            keys = ("overrides", "override_basis", "basis_scope", "assumptions")
+            editable = {key: latest[key] for key in keys}
+            raise HTTPException(409, exc.detail(editable)) from exc
         apply_update(profile, payload)
         session.commit()
         return analysis_response(
@@ -1439,8 +1516,17 @@ def metrics(
 
 
 @api_router.get("/watchlist")
-def get_watchlist(request: Request, horizon: int = 5) -> list[dict[str, Any]]:
+def get_watchlist(request: Request, response: Response, horizon: int = 5) -> list[dict[str, Any]]:
+    return _watchlist_view(request, horizon, response)
+
+
+def _watchlist_view(
+    request: Request, horizon: int, response: Response | None = None,
+) -> list[dict[str, Any]]:
     with _session(request) as session:
+        revision = watchlist_revision(session)
+        if response is not None:
+            response.headers["X-Watchlist-Revision"] = str(revision)
         items = session.scalars(
             select(Watchlist)
             .options(selectinload(Watchlist.security))
@@ -1453,6 +1539,7 @@ def get_watchlist(request: Request, horizon: int = 5) -> list[dict[str, Any]]:
         return [
             {
                 "security_id": item.security_id,
+                "revision": revision,
                 "active": item.active,
                 "position": item.position,
                 "security": _security_brief(item.security),
@@ -1463,12 +1550,27 @@ def get_watchlist(request: Request, horizon: int = 5) -> list[dict[str, Any]]:
 
 
 @api_router.put("/watchlist")
-def replace_watchlist(payload: WatchlistReplace, request: Request) -> list[dict[str, Any]]:
+def replace_watchlist(
+    payload: WatchlistReplace, request: Request, response: Response,
+) -> list[dict[str, Any]]:
     with HOLDINGS_LOCK, _session(request) as session:
-        resolved = [
-            (_resolve_watchlist_security(session, item), item)
-            for item in payload.items
-        ]
+        try:
+            expected = payload.expected_revision
+            if expected is not None and expected != watchlist_revision(session):
+                claim_settings(session, WatchlistRevision, {"id": 1}, expected)
+            # Resolving an unknown ticker can call a provider. Claim the list after lookup,
+            # then check the revision again in the transaction that replaces its contents.
+            resolved = [
+                (_resolve_watchlist_security(session, item), item) for item in payload.items
+            ]
+            version = claim_settings(session, WatchlistRevision, {"id": 1}, expected)
+        except SettingsConflict as exc:
+            choices = session.execute(select(
+                Watchlist.security_id, Security.symbol, Watchlist.active,
+                Watchlist.position, Watchlist.holding_status,
+            ).join(Security).order_by(Watchlist.position, Watchlist.id))
+            latest = {"items": [dict(row) for row in choices.mappings()]}
+            raise HTTPException(409, exc.detail(latest)) from exc
         security_ids = [security.id for security, _ in resolved]
         if len(security_ids) != len(set(security_ids)):
             raise HTTPException(status_code=422, detail="自选证券不能重复")
@@ -1496,6 +1598,7 @@ def replace_watchlist(payload: WatchlistReplace, request: Request) -> list[dict[
                 ):
                     raise HTTPException(409, "实际持仓由 IBKR 同步，不能手动覆盖持仓状态")
                 previous_holdings[security.id] = broker_status
+        version.revision += 1
         session.execute(delete(Watchlist))
         session.add_all(
             [
@@ -1513,7 +1616,27 @@ def replace_watchlist(payload: WatchlistReplace, request: Request) -> list[dict[
         )
         session.commit()
     queue_daily_bar_refresh(request, added_daily_ids)
-    return get_watchlist(request)
+    return get_watchlist(request, response)
+
+
+def _effective_impact_predicate(now: datetime) -> ColumnElement[bool]:
+    fact_time = func.coalesce(Event.first_disclosed_at, Event.occurred_at)
+    return and_(
+        EventSecurityImpact.is_current.is_(True), EventSecurityImpact.status == "complete",
+        Event.analysis_stale.is_(False), Event.status != "excluded",
+        Event.demand_status != "narrative_only", ~Event.observed_demand.contains("仅有叙事"),
+        or_(fact_time.is_(None), fact_time <= now + timedelta(minutes=5)),
+    )
+
+
+def _analysis_coverage(session: Session, now: datetime) -> dict[str, Any]:
+    impact = EventSecurityImpact
+    query = select(
+        func.count(case((recent_news_predicate(now), impact.id))).label("recent"),
+        func.max(impact.created_at).label("last_effective_at"),
+    ).select_from(impact).join(Event).where(_effective_impact_predicate(now))
+    row = session.execute(query).one()
+    return {"recent_effective_impacts": row.recent, "last_effective_at": row.last_effective_at}
 
 
 @api_router.get("/health")
@@ -1547,9 +1670,50 @@ def health(request: Request) -> dict[str, Any]:
             if item["capability"] == "news" and item["coverage"] == "broad"
             and item["availability"] == "fresh" for market in item["markets"]
         }
+        now = datetime.now(UTC)
+        research = _analysis_coverage(session, now)
+        latest_analysis = session.scalar(select(IngestionRun).where(
+            IngestionRun.summary["stop_reason"].as_string().is_not(None),
+        ).order_by(IngestionRun.id.desc()).limit(1))
+        queue = AnalysisFunnel()
+        queue.measure_queue(session, now)
+        summary = latest_analysis.summary if latest_analysis else {}
+        no_output = not research["recent_effective_impacts"]
+        blocker: str | None
+        if not settings.auto_analyze:
+            blocker = "auto_analyze_disabled"
+        elif not settings.llm_enabled:
+            blocker = "llm_disabled"
+        elif not settings.llm_configured and not getattr(_coordinator(request).analyzer,
+                                                        "_completion", None):
+            blocker = "llm_not_configured"
+        elif budget_status.get("blocked"):
+            blocker = "budget_exhausted" if budget_status["block_reason"] == "daily_limit" else (
+                "budget_unavailable")
+        elif summary.get("first_blocker") in {
+            "budget_exhausted", "budget_unavailable", "analysis_failed",
+            "no_candidates_matched", "no_new_impacts", "pipeline_failed",
+        }:
+            blocker = summary["first_blocker"]
+        elif queue.window_eligible:
+            blocker = "awaiting_analysis"
+        else:
+            blocker = "no_eligible_events" if no_output else None
+        research.update(
+            window_eligible=queue.window_eligible, oldest_pending_at=queue.oldest_pending_at,
+            latest_run_id=latest_analysis.id if latest_analysis else None,
+            funnel=({f.name: summary.get(f.name) for f in fields(AnalysisFunnel)}
+                    if latest_analysis else None),
+            first_blocker=blocker,
+            warning="近 7 天报道的当前有效个股分析为 0，研究缺覆盖。" if no_output else None,
+        )
+        source_ok = broad_markets == VALID_MARKETS
         return {
             "service_status": "ok",
-            "status": "ok" if broad_markets == VALID_MARKETS else "degraded",
+            "status": "ok" if source_ok and not (no_output and (
+                queue.window_eligible or latest_analysis)) else "degraded",
+            "overall_status": "ok" if source_ok and not no_output else "degraded",
+            "analysis": research,
             "coverage_warning": (
                 None
                 if broad_markets == VALID_MARKETS
@@ -1588,7 +1752,7 @@ def dashboard(
     horizon: int = 5,
 ) -> HTMLResponse:
     opportunities = _dashboard_opportunities(request, market, theme, horizon)
-    watchlist = get_watchlist(request, horizon)
+    watchlist = _watchlist_view(request, horizon)
     themes = list_themes(request, q=theme, limit=30)
     coverage = health(request)
     with _session(request) as session:
@@ -1661,11 +1825,19 @@ def opportunity_page(
 @web_router.get("/securities/{security_id}", response_class=HTMLResponse)
 def security_page(security_id: int, request: Request, horizon: int = 5) -> HTMLResponse:
     security = get_security(security_id, request, horizon)
+    cutoff = None
+    if security["market"] in {"US", "HK"}:
+        from .services.daily_bars import SOURCE
+
+        with _session(request) as session:
+            cutoff = session.scalar(select(func.max(DailyBar.trade_date)).where(
+                DailyBar.security_id == security_id, DailyBar.source == SOURCE,
+            ))
     return request.app.state.templates.TemplateResponse(
         request=request,
         name="security.html",
         context={
-            "security": security,
+            "security": security, "chart_cutoff": cutoff,
             "horizon": horizon,
             "pe_analysis": get_pe_analysis(security_id, request)
             if security["watchlisted"]
@@ -1710,13 +1882,31 @@ def metrics_page(
 @web_router.get("/watchlist", response_class=HTMLResponse)
 def watchlist_page(request: Request) -> HTMLResponse:
     with _session(request) as session:
+        revision = watchlist_revision(session)
         holdings = read_holdings(session)
         now = datetime.now(UTC)
         entries = session.scalars(select(Watchlist).options(
             selectinload(Watchlist.security).selectinload(Security.pe_analysis_profile),
         ).order_by(Watchlist.position, Watchlist.id)).all()
+        companies = read_company_research_batch(
+            session, [item.security for item in entries], now=now,
+        )
+        impact = EventSecurityImpact
+        published = latest_recent_news_time(now)
+        ranked = select(
+            impact.security_id, Event.id.label("event_id"), Event.title,
+            published.label("published_at"), func.row_number().over(
+                partition_by=impact.security_id, order_by=(published.desc(), impact.id.desc()),
+            ).label("rank"),
+        ).select_from(impact).join(Event).where(
+            impact.security_id.in_(companies), _effective_impact_predicate(now),
+            recent_news_predicate(now),
+        ).subquery()
+        recent = {row.security_id: row for row in session.execute(
+            select(ranked).where(ranked.c.rank == 1))}
         items = [{
-            "security_id": item.security_id,
+            "security_id": item.security_id, "company_research": companies[item.security_id],
+            "recent_event": recent.get(item.security_id),
             "active": item.active,
             "position": item.position,
             "security": _security_brief(item.security),
@@ -1731,7 +1921,7 @@ def watchlist_page(request: Request) -> HTMLResponse:
     return request.app.state.templates.TemplateResponse(
         request=request,
         name="watchlist.html",
-        context={"items": items, "holdings": holdings},
+        context={"items": items, "holdings": holdings, "revision": revision},
     )
 
 

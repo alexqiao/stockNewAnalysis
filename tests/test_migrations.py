@@ -43,6 +43,49 @@ def test_pe_basis_migration_preserves_existing_assumptions_and_has_one_head(
         get_settings.cache_clear()
 
 
+def test_settings_revision_upgrade_keeps_preexisting_profile_and_list_values(
+    tmp_path: Path, monkeypatch: MonkeyPatch,
+) -> None:
+    url = f"sqlite:///{tmp_path / 'settings-upgrade.db'}"
+    monkeypatch.setenv("DATABASE_URL", url)
+    get_settings.cache_clear()
+    config, engine = Config("alembic.ini"), build_engine(url)
+    try:
+        command.upgrade(config, "ec4710b5a692")
+        with engine.begin() as connection:
+            tables = ("pe_analysis_profiles", "portfolio_risk_profiles", "security_risk_profiles")
+            for table in tables:
+                if "revision" in {col["name"] for col in inspect(connection).get_columns(table)}:
+                    connection.execute(text(f"ALTER TABLE {table} DROP COLUMN revision"))
+            connection.execute(text(
+                "INSERT INTO portfolio_risk_profiles (id, total_value, updated_at) "
+                "VALUES (1, 125, '2026-01-01')"
+            ))
+            connection.execute(text(
+                "INSERT INTO security_risk_profiles (security_id, stop_price, updated_at) "
+                "VALUES (7, 32, '2026-01-01')"
+            ))
+            connection.execute(text(
+                "INSERT INTO watchlist (security_id, position, active, holding_status, created_at) "
+                "VALUES (7, 3, 1, 'long', '2026-01-01')"
+            ))
+        command.upgrade(config, "head")
+        with engine.connect() as conn:
+            portfolio = conn.execute(text(
+                "SELECT total_value, revision FROM portfolio_risk_profiles"
+            ))
+            single = conn.execute(text("SELECT stop_price, revision FROM security_risk_profiles"))
+            watchlist = conn.execute(text("SELECT position, holding_status FROM watchlist"))
+            assert portfolio.one() == (125, 0)
+            assert single.one() == (32, 0)
+            assert watchlist.one() == (3, "long")
+            assert inspect(conn).has_table("watchlist_revision")
+            assert conn.scalar(text("SELECT version_num FROM alembic_version")) == SCHEMA_REVISION
+    finally:
+        engine.dispose()
+        get_settings.cache_clear()
+
+
 def test_upgrade_handles_tables_created_before_migrations(
     tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:

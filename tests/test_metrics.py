@@ -4,9 +4,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from bs4 import BeautifulSoup
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from trade_news_analysis.config import Settings
+from trade_news_analysis.db import SessionFactory
+from trade_news_analysis.main import create_app
 from trade_news_analysis.models import Security, SecuritySignalSnapshot, SignalOutcome
 from trade_news_analysis.services.evaluation import EVALUATION_VERSION
 from trade_news_analysis.services.evidence import EVIDENCE_RULE_VERSION
@@ -478,3 +483,50 @@ def test_new_scoring_metrics_do_not_relabel_or_mix_old_snapshots(session: Sessio
     assert report["by_scoring_version"][LEGACY_SCORING_VERSION]["sample_size"] == 1
     assert report["by_scoring_version"]["mixed:old+new"]["sample_size"] == 1
     assert "scoring_rule_version" not in originals[0].components
+
+
+def test_metrics_headline_uses_signed_returns_and_distinct_local_entry_dates(
+    session: Session, session_factory: SessionFactory, settings: Settings,
+) -> None:
+    from trade_news_analysis.risk_models import ActionDecisionSnapshot
+    from trade_news_analysis.services.action_counterfactual import RECORDING_VERSION
+
+    entry = datetime(2026, 1, 5, 12, tzinfo=UTC)
+    for side, excess, horizon in (("bullish", 1, 1), ("bearish", 5, 5)):
+        outcome, snapshot, security = metric_row(side, 50 if side == "bullish" else -50,
+                                                  excess, entry)
+        snapshot.direction, snapshot.rank, snapshot.horizon = side, 1, horizon
+        outcome.baseline_at, outcome.observed_at = entry, entry + timedelta(days=horizon)
+        outcome.entry_price, outcome.exit_price = 100, 100 + excess
+        outcome.benchmark_entry = outcome.benchmark_exit = 100
+        outcome.return_pct, outcome.benchmark_return_pct = excess, 0
+        outcome.actual_direction, outcome.predicted_direction = "bullish", side
+        outcome.correct, outcome.evaluation_version = side == "bullish", EVALUATION_VERSION
+        session.add(outcome)
+        session.flush()
+        session.add(ActionDecisionSnapshot(
+            security_id=security.id, market="US", direction=side, horizon=horizon,
+            as_of=entry, action_code="review", policy_version="test", dedupe_key=side,
+            inputs={"action_counterfactual": {"recording_version": RECORDING_VERSION,
+                                              "status": "unavailable",
+                                              "reasons": [{"code": "costs_unknown"}]}},
+        ))
+    session.commit()
+    with TestClient(create_app(settings=settings, session_factory=session_factory)) as client:
+        report = client.get("/api/v1/metrics").json()
+        assert report["sample_size"] == 2 and report["direction_hits"] == 1
+        assert report["distinct_entry_date_count"] == 1 and report["decision_periods"] == 2
+        assert report["hit_rate"] == .5 and report["average_excess_return_pct"] == 3
+        assert report["average_directional_excess_return_pct"] == -2
+        html = BeautifulSoup(client.get("/metrics").text, "html.parser")
+        for area in (html.select_one(".page-heading"), html.select_one(".metric-grid")):
+            assert "方向命中率" in area.text and "50.0%" in area.text
+            assert "方向折算平均超额" in area.text and "-2.00" in area.text
+        assert "有效样本 2/30" in html.text and "市场与周期入场期 2/20" in html.text
+        coverage = report["action_counterfactual"]
+        assert coverage["complete_count"] == 0 and coverage["total_snapshot_count"] == 2
+        assert coverage["gaps"][0]["code"] == "costs_unknown"
+        assert "单边费用和滑点" in html.select_one("#counterfactual-coverage").text
+        assert client.get("/api/v1/metrics?horizon=1").json()["action_counterfactual"][
+            "total_snapshot_count"] == 1
+        assert "尚未记录行动快照" in client.get("/metrics?market=A").text

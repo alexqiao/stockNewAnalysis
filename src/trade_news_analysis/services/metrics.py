@@ -8,10 +8,12 @@ from math import sqrt
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from ..models import Security, SecuritySignalSnapshot, SignalOutcome
+from ..risk_models import ActionDecisionSnapshot, ActionEvaluationResult
+from . import action_counterfactual
 from .evaluation import EVALUATION_VERSION
 from .evidence import EVIDENCE_RULE_VERSION
 from .normalization import ensure_aware
@@ -191,6 +193,8 @@ def _summarize(
     return {
         "sample_size": n,
         "decision_periods": len({_period_key(row) for row in rows}),
+        "distinct_entry_date_count": len({_entry_key(row)[2].date() for row in rows}),
+        "direction_hits": sum(outcome.correct for outcome, _, _ in rows),
         "hit_rate": sum(int(outcome.correct) for outcome, _, _ in rows) / n if n else None,
         "average_excess_return_pct": (
             sum(outcome.excess_return_pct for outcome, _, _ in rows) / n if n else None
@@ -250,6 +254,46 @@ def _version_metrics(
             "方向折算超额变化为方向符号乘标的超额收益，不是做空、减仓或组合收益。"
         ),
     }
+
+
+def _counterfactual_coverage(
+    session: Session, security_id: int | None, market: str | None, horizon: int | None,
+    since: datetime | None,
+) -> dict[str, Any]:
+    snapshot, outcome = ActionDecisionSnapshot, ActionEvaluationResult
+    frozen, result = snapshot.inputs, outcome.payload
+    # Report the first missing requirement per frozen scenario, in calibration order.
+    reason = case(
+        (func.coalesce(frozen[("action_counterfactual", "recording_version")].as_string(), "")
+         != action_counterfactual.RECORDING_VERSION, "legacy_recording"),
+        (frozen[("action_counterfactual", "status")].as_string() == "unavailable",
+         func.coalesce(frozen[("action_counterfactual", "reasons", 0, "code")].as_string(),
+                       "inputs_missing")),
+        (outcome.id.is_(None), "pending"),
+        (func.coalesce(result[("action_counterfactual", "evaluation_version")].as_string(), "")
+         != action_counterfactual.EVALUATION_VERSION, "legacy_evaluation"),
+        (result[("action_counterfactual", "status")].as_string() == "complete", "complete"),
+        else_=func.coalesce(result[("action_counterfactual", "reasons", 0, "code")].as_string(),
+                            "outcome_missing"),
+    ).label("scenario_status")
+    query = select(reason, func.count()).select_from(snapshot).outerjoin(
+        outcome, outcome.snapshot_id == snapshot.id,
+    ).group_by(reason)
+    if security_id is not None:
+        query = query.where(snapshot.security_id == security_id)
+    if market:
+        query = query.where(snapshot.market == market)
+    if horizon:
+        query = query.where(snapshot.horizon == horizon)
+    if since:
+        query = query.where(snapshot.as_of >= ensure_aware(since))
+    counts = dict(session.execute(query).tuples().all())
+    labels = {**action_counterfactual.REASONS, "inputs_missing": "冻结的情景输入不完整",
+              "pending": "尚无到期验证结果", "outcome_missing": "验证缺少可比结果"}
+    return {"total_snapshot_count": sum(counts.values()),
+            "complete_count": counts.get("complete", 0),
+            "gaps": [{"code": code, "reason": labels.get(code, code), "count": count}
+                     for code, count in sorted(counts.items()) if code != "complete"]}
 
 
 def build_metrics(
@@ -338,4 +382,7 @@ def build_metrics(
     return {
         **grouped[EVALUATION_VERSION],
         "by_evaluation_version": grouped,
+        "action_counterfactual": _counterfactual_coverage(
+            session, security_id, market, horizon, since,
+        ),
     }

@@ -26,7 +26,10 @@ METRICS: dict[str, tuple[str, tuple[str, ...]]] = {
         "WeightedAverageNumberOfDilutedSharesOutstanding",
         "AdjustedWeightedAverageShares",
     )),
+    "shares_outstanding": ("期末总股本", ("SharesOutstanding",)),
 }
+PERIOD_LABELS = {"quarter": "单季度", "half_year": "半年度", "nine_month": "九个月累计",
+                 "annual": "年度", "instant": "期末"}
 STATUS_LABELS = {
     "supporting": "经营指标改善", "weakening": "经营指标走弱", "mixed": "经营表现分化",
     "insufficient_data": "资料不足", "not_applicable": "不适用公司经营指标",
@@ -47,15 +50,22 @@ def metric_key(concept: str) -> str | None:
     return next((key for key, (_label, names) in METRICS.items() if leaf in names), None)
 
 
-def period_kind(fact: ResearchFinancialFact) -> str | None:
-    if fact.period_start is None or fact.period_start > fact.period_end:
-        return None
-    days = (fact.period_end - fact.period_start).days + 1
+def duration_kind(days: int) -> str | None:
     if 80 <= days <= 100:
         return "quarter"
+    if 170 <= days <= 195:
+        return "half_year"
+    if 255 <= days <= 290:
+        return "nine_month"
     if 330 <= days <= 380:
         return "annual"
     return None
+
+
+def period_kind(fact: ResearchFinancialFact) -> str | None:
+    if fact.period_start is None:
+        return "instant" if metric_key(fact.concept) == "shares_outstanding" else None
+    return duration_kind((fact.period_end - fact.period_start).days + 1)
 
 
 def fact_payload(fact: ResearchFinancialFact, revisions: int) -> dict[str, Any]:
@@ -64,6 +74,7 @@ def fact_payload(fact: ResearchFinancialFact, revisions: int) -> dict[str, Any]:
         "source": fact.source, "source_url": fact.source_url, "concept": fact.concept,
         "period_start": fact.period_start.isoformat() if fact.period_start else None,
         "period_end": fact.period_end.isoformat(), "period_kind": period_kind(fact),
+        "fiscal_period": fact.fiscal_period,
         "available_at": utc(fact.available_at).isoformat(), "accession": fact.accession,
         "revisions_count": revisions,
     }
@@ -85,7 +96,10 @@ def _comparison(
     signal = "supporting" if (delta < 0 if diluted else delta > 0) else "weakening"
     if math.isclose(value, base, rel_tol=1e-9, abs_tol=1e-9):
         signal = "mixed"
-    return {"status": "available", "change": delta, "change_pct": pct,
+    warning = "基期非正，仅比较金额变化" if base <= 0 else ""
+    if pct is not None and abs(pct) >= 300:
+        warning = "变动幅度达 300% 或以上，留意小基数放大效应"
+    return {"status": "available", "change": delta, "change_pct": pct, "warning": warning,
             "baseline": previous, "signal": signal, "note": note}
 
 
@@ -136,12 +150,12 @@ def _period(
         return {**empty, "latest": current, "history": series[:8],
                 "yoy": dict(unknown), "previous": dict(unknown),
                 "alternatives": conflicts, "gaps": [note]}
-    current_start = datetime.fromisoformat(current["period_start"]).date()
+    current_start = datetime.fromisoformat(current["period_start"] or current["period_end"]).date()
     current_end = datetime.fromisoformat(current["period_end"]).date()
     days = (current_end - current_start).days
     yoy, previous = None, None
     for candidate in series[1:]:
-        start = datetime.fromisoformat(candidate["period_start"]).date()
+        start = datetime.fromisoformat(candidate["period_start"] or candidate["period_end"]).date()
         end = datetime.fromisoformat(candidate["period_end"]).date()
         comparable = abs((end - start).days - days) <= 7
         if comparable and 350 <= (current_start - start).days <= 380 and (
@@ -150,8 +164,9 @@ def _period(
             yoy = yoy or candidate
         if comparable and (current_start - end).days == 1:
             previous = previous or candidate
-    yoy_result = _comparison(current, yoy, diluted=key == "diluted_shares")
-    previous_result = _comparison(current, previous, diluted=key == "diluted_shares")
+    shares = key in {"diluted_shares", "shares_outstanding"}
+    yoy_result = _comparison(current, yoy, diluted=shares)
+    previous_result = _comparison(current, previous, diluted=shares)
     gaps = []
     for name, baseline, comparison in (
         ("同比", yoy, yoy_result), ("前期", previous, previous_result),
@@ -176,11 +191,13 @@ def _period(
 
 
 def latest_period(metric: Mapping[str, Any]) -> dict[str, Any]:
-    periods = [metric["quarter"], metric["annual"]]
+    periods = [metric[kind] for kind in PERIOD_LABELS if kind in metric]
     return max(periods, key=lambda period: (period.get("latest") or {}).get("period_end", ""))
 
 
-def build_fundamentals(facts: list[ResearchFinancialFact], *, fund: bool) -> dict[str, Any]:
+def build_fundamentals(
+    facts: list[ResearchFinancialFact], *, fund: bool, market: str = "",
+) -> dict[str, Any]:
     if fund:
         return {"status": "not_applicable", "label": STATUS_LABELS["not_applicable"],
                 "summary": "该证券被识别为基金；公司营收、利润和 PE 不能代表基金持有逻辑。",
@@ -189,10 +206,13 @@ def build_fundamentals(facts: list[ResearchFinancialFact], *, fund: bool) -> dic
                                      "费用、折溢价与底层资产风险是否变化？"]}
     valid = [fact for fact in facts if math.isfinite(fact.value) and fact.unit.strip()]
     metrics: list[dict[str, Any]] = []
+    share_key = "shares_outstanding" if market == "A" else "diluted_shares"
     for key, (label, _names) in METRICS.items():
+        if key in {"diluted_shares", "shares_outstanding"} and key != share_key:
+            continue
         selected = [fact for fact in valid if metric_key(fact.concept) == key]
         # Instant shares outstanding is not a substitute for diluted weighted-average shares.
-        if key == "diluted_shares":
+        if key == share_key:
             selected = [fact for fact in selected if fact.unit.lower() == "shares"
                         and fact.value > 0]
             unsupported_units = []
@@ -200,16 +220,15 @@ def build_fundamentals(facts: list[ResearchFinancialFact], *, fund: bool) -> dic
             unsupported_units = sorted({fact.unit for fact in selected
                                         if fact.unit not in MONEY_UNITS})
             selected = [fact for fact in selected if fact.unit in MONEY_UNITS]
-        quarter = _period(selected, key, "quarter")
-        annual = _period(selected, key, "annual")
+        periods = {kind: _period(selected, key, kind) for kind in PERIOD_LABELS}
         if unsupported_units:
             warning = "已排除不支持的货币单位：" + "、".join(unsupported_units)
-            for period in (quarter, annual):
+            for period in periods.values():
                 period["gaps"].append(warning + "；不把每股、比例或缩放值当作货币总额")
-        chosen = latest_period({"quarter": quarter, "annual": annual})
+        chosen = latest_period(periods)
         metrics.append({"key": key, "label": label,
                         "unit": chosen["latest"]["unit"] if chosen["latest"] else None,
-                        "quarter": quarter, "annual": annual})
+                        **periods})
     selected_periods = [(row, latest_period(row)) for row in metrics]
     signals = [period["status"] for _row, period in selected_periods
                if period["status"] in {"supporting", "weakening"}]
@@ -218,7 +237,7 @@ def build_fundamentals(facts: list[ResearchFinancialFact], *, fund: bool) -> dic
     operating_signal = signals[0] if len(set(signals)) == 1 else "mixed"
     if not comparable_count:
         status = "insufficient_data"
-    elif comparable_count < len(METRICS):
+    elif comparable_count < len(metrics):
         status = "partial"
     else:
         status = operating_signal
@@ -237,9 +256,14 @@ def build_fundamentals(facts: list[ResearchFinancialFact], *, fund: bool) -> dic
         basis = "同比" if period["comparison_basis"] == "yoy" else "较前期"
         change = (f"{basis} {pct:+.1f}%" if pct is not None
                   else f"{basis}变化 {comparison['change']:+,.2f} {latest['unit']}")
-        kind = "单季度" if latest["period_kind"] == "quarter" else "年度"
-        observations.append(f"截至 {latest['period_end']} 的{kind}{metric['label']}{change}")
-        if metric["key"] == "diluted_shares" and comparison["change"] > 0:
+        kind = PERIOD_LABELS[latest["period_kind"]]
+        base = comparison["baseline"]
+        amounts = (f"本期 {latest['value']:,.2f} {latest['unit']}，"
+                   f"基数 {base['value']:,.2f} {base['unit']}（{base['period_end']}）")
+        warning = f"，{comparison['warning']}" if comparison.get("warning") else ""
+        observations.append(f"截至 {latest['period_end']} 的{kind}{metric['label']}{change}"
+                            f"（{amounts}{warning}）")
+        if metric["key"] == share_key and comparison["change"] > 0:
             questions.append("股数增加是否削弱每股收益与长期持有回报？")
         elif period["status"] == "weakening":
             questions.append(f"{metric['label']}走弱是暂时因素还是原经营假设发生变化？")
@@ -248,10 +272,24 @@ def build_fundamentals(facts: list[ResearchFinancialFact], *, fund: bool) -> dic
                      "经营现金流与利润变化是否一致？",
                      "当前估值是否仍匹配这些经营假设？"]
     summary = "；".join(observations) if observations else "尚无足够同口径财务事实形成经营比较"
+    reports = {row["key"]: period["latest"] and {
+        key: period["latest"][key] for key in ("period_start", "period_end", "period_kind")
+    } for row, period in selected_periods}
+    ends = {point["period_end"] for point in reports.values() if point}
+    starts = {point["period_start"] for point in reports.values()
+              if point and point["period_start"]}
+    mixed = len(ends) > 1 or len(starts) > 1
+    alignment = ("跨期" if mixed else "已有指标报告期对齐" if ends else "缺少报告期")
+    if mixed:
+        alignment += "：" + "、".join(
+            f"{row['label']} {point['period_end']}（{PERIOD_LABELS[point['period_kind']]}）"
+            for row, period in selected_periods if (point := period["latest"])
+        )
     return {"status": status, "label": STATUS_LABELS[status],
             "operating_signal": operating_signal if comparable_count else "insufficient_data",
-            "coverage": {"comparable": comparable_count, "total": len(METRICS)},
-            "summary": summary + f"。可比指标覆盖 {comparable_count}/{len(METRICS)}。",
+            "coverage": {"comparable": comparable_count, "total": len(metrics)},
+            "period_alignment": {"label": alignment, "cross_period": mixed, "metrics": reports},
+            "summary": f"可比指标覆盖 {comparable_count}/{len(metrics)}，{alignment}。{summary}。",
             "metrics": metrics, "gaps": gaps, "review_questions": questions[:3],
             "scope_note": "系统经营观察：比较可见财务事实，不等于用户持有理由或买卖结论；"
                           "前期比较可能受季节性影响；股数减少也可能源于回购，"

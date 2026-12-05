@@ -6,19 +6,29 @@ function researchMessage(element, message) {
   element.classList.remove('hidden');
 }
 const changedFields = new WeakMap();
+const sectionRevisions = new Map();
 function researchRequest(url, method, payload) {
   return window.RunPoller.request(url, {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
 }
-async function refreshResearchSection(form) {
-  const section = form.closest('section');
-  if (!section?.id) return;
+async function refreshResearchSection(form, result) {
+  let section = form.closest('section');
+  if (!section?.id || (!section.dataset.summaryUrl && !result.section_html)) return;
+  const id = section.id;
+  const revision = (sectionRevisions.get(id) || 0) + 1;
+  sectionRevisions.set(id, revision);
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 20000);
   try {
-    const response = await fetch(window.location.href, {signal: controller.signal});
-    if (!response.ok) throw new Error('资料已保存，暂时无法更新页面摘要。');
-    const updated = new DOMParser().parseFromString(await response.text(), 'text/html').getElementById(section.id);
-    if (!updated) return;
+    let html = result.section_html;
+    if (!html) {
+      const response = await fetch(section.dataset.summaryUrl, {signal: controller.signal});
+      if (!response.ok) throw new Error('资料已保存，暂时无法更新页面摘要。');
+      html = await response.text();
+    }
+    if (sectionRevisions.get(id) !== revision) return;
+    section = document.getElementById(id);
+    const updated = new DOMParser().parseFromString(html, 'text/html').getElementById(id);
+    if (!section || !updated) return;
     // Retain every editor in this section, including unrelated unsaved drafts.
     section.querySelectorAll('form').forEach(existing => {
       const replacement = [...updated.querySelectorAll('form')].find(item => item.dataset.endpoint === existing.dataset.endpoint);
@@ -78,9 +88,14 @@ document.addEventListener('submit', async event => {
   if (form.dataset.saving === 'true' || !form.reportValidity()) return;
   const message = form.querySelector('[role="status"]');
   const payload = {};
+  if (form.hasAttribute('data-revision')) payload.expected_revision = Number(form.dataset.revision);
   form.querySelectorAll('[name]:not(:disabled)').forEach(input => {
     if (form.dataset.riskDefaults && !(changedFields.get(form) || new Set()).has(input.name)) return;
     const value = input.value.trim();
+    if (input.dataset.reportField) {
+      if (value) (payload.financial_report ??= {})[input.dataset.reportField] = input.type === 'number' ? Number(value) : value;
+      return;
+    }
     payload[input.name] = input.type === 'checkbox' ? input.checked : value === '' ? null :
       (input.type === 'number' || ['article_id', 'event_id', 'expected_evidence_version', 'expected_revision'].includes(input.name) ? Number(value) : value);
   });
@@ -90,6 +105,7 @@ document.addEventListener('submit', async event => {
   researchMessage(message, '正在保存…');
   try {
     const result = await researchRequest(form.dataset.endpoint, form.dataset.method || 'POST', payload);
+    if (form.hasAttribute('data-revision')) form.dataset.revision = result.revision;
     if (form.hasAttribute('data-proof-review') && Number.isInteger(result.revision)) {
       form.closest('[data-proof-panel]').querySelectorAll('[data-proof-review]').forEach(editor => {
         // Our own save changes the shared review revision, while preserving sibling drafts.
@@ -103,9 +119,11 @@ document.addEventListener('submit', async event => {
     }
     changedFields.delete(form); delete form.dataset.dirty;
     researchMessage(message, '已保存，正在更新本节摘要…');
-    try { await refreshResearchSection(form); researchMessage(message, result.reanalysis?.message || result.message || '已保存并更新本节资料；其他表单的草稿保留。'); }
+    try { await refreshResearchSection(form, result); researchMessage(message, result.reanalysis?.message || result.message || '已保存并更新本节资料；其他表单的草稿保留。'); }
     catch (_) { researchMessage(message, '已保存。页面摘要暂未更新，可稍后重新查看；其他草稿保留。'); }
   } catch (error) {
+    if (form.hasAttribute('data-revision') && window.RunPoller.showRevisionConflict(message, error,
+      revision => { form.dataset.revision = revision; })) return;
     researchMessage(message, error.status === 409 ?
       `${error.message}。当前草稿已保留，请重新打开事件核对最新依据后再提交。` : error.message);
   }
@@ -151,6 +169,7 @@ function renderResearchRecord(kind, record) {
     add('p', `内容状态：${record.content_status || '未知'} · 发布：${recordTime(record.published_at)}`);
   } else if (kind === 'expectations') {
     add('h3', `${record.metric || '预期'} · ${record.financial_period || '期间未知'}`);
+    if (record.missing_fields?.length) add('p', '预期存在但缺单位口径 · ' + record.missing_fields.join('、'));
     add('p', `${record.value ?? '未知'} ${record.unit || ''} · ${record.is_pre_release ? '发布前已记录' : '后获知 / 不用于发布前比较'}`);
     add('p', `关联事件：${record.event_key || '未知'} · 出处声明时间：${recordTime(record.expected_at)}`);
   } else {
@@ -253,9 +272,7 @@ if (refreshButton) {
   });
 }
 
-const calibrationData = document.getElementById('calibration-data');
-if (calibrationData) {
-  const data = JSON.parse(calibrationData.textContent);
+function renderCalibration(data) {
   const root = document.getElementById('calibration-content');
   const labels = {
     action_counterfactual: '动作与维持持仓的情景对照', scope_note: '适用范围',
@@ -345,3 +362,19 @@ if (calibrationData) {
   }
   renderObject(data, root);
 }
+
+const calibrationButton = document.getElementById('load-calibration');
+calibrationButton?.addEventListener('click', async () => {
+  if (calibrationButton.disabled) return;
+  calibrationButton.disabled = true;
+  const status = document.getElementById('calibration-status');
+  status.textContent = '正在读取历史校准统计…';
+  try {
+    renderCalibration(await window.RunPoller.request(calibrationButton.dataset.endpoint));
+    calibrationButton.hidden = true;
+    status.textContent = '历史校准统计已加载。';
+  } catch (error) {
+    status.textContent = error.message;
+    calibrationButton.disabled = false;
+  }
+});

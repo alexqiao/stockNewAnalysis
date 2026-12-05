@@ -9,6 +9,7 @@ import pytest
 from trade_news_analysis.services.x_posts import _SCROLL_AND_COLLECT_SCRIPT
 
 playwright_api = pytest.importorskip("playwright.sync_api")
+pytestmark = pytest.mark.browser
 
 NOW = datetime(2026, 9, 15, 8, tzinfo=UTC)
 NOW_MS = int(NOW.timestamp() * 1000)

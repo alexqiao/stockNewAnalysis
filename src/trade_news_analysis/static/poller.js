@@ -30,6 +30,27 @@
       upstream?.removeEventListener('abort', abort);
     }
   }
+  function showRevisionConflict(target, error, adopt) {
+    const latest = error.detail?.latest;
+    if (error.status !== 409 || !Number.isInteger(latest?.revision)) return false;
+    target.classList.remove('hidden');
+    target.textContent = error.message + '。当前草稿已保留。';
+    const details = document.createElement('details');
+    const title = document.createElement('summary');
+    title.textContent = '核对服务器保存的内容';
+    const values = document.createElement('pre');
+    values.textContent = JSON.stringify(latest, null, 2);
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'secondary';
+    button.textContent = '已核对，以当前草稿继续编辑';
+    button.onclick = () => {
+      adopt(latest.revision);
+      target.textContent = `草稿已保留，可编辑后按版本 ${latest.revision} 再次保存。`;
+    };
+    details.append(title, values, button);
+    target.append(details);
+    return true;
+  }
   function restore(storageKey) {
     try { const id = Number(sessionStorage.getItem(storageKey)); return Number.isInteger(id) && id > 0 ? id : null; }
     catch (_) { return null; }
@@ -61,5 +82,5 @@
     return {stop};
   }
   window.addEventListener('pagehide', () => { [...active].forEach(stop => stop()); });
-  window.RunPoller = {request, start, restore};
+  window.RunPoller = {request, start, restore, showRevisionConflict};
 })();

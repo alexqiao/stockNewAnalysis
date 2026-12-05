@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, DecimalException
 from typing import Any
@@ -114,7 +115,10 @@ def _load_quote(settings: Settings) -> Quote:
         raise LLMBudgetUnavailable("预算保护：无法确认模型价格和容量，已停止模型调用") from None
 
 
-def complete(settings: Settings, system: str, prompt: str, *, purpose: str) -> str:
+def complete(
+    settings: Settings, system: str, prompt: str, *, purpose: str,
+    on_send: Callable[[], None] | None = None,
+) -> str:
     if not settings.llm_enabled:
         raise RuntimeError("模型调用已暂停：LLM_ENABLED=false")
     if not settings.llm_configured or not settings.llm_api_key:
@@ -137,6 +141,8 @@ def complete(settings: Settings, system: str, prompt: str, *, purpose: str) -> s
         with OpenAI(api_key=settings.llm_api_key.get_secret_value(),
                     base_url=OPENROUTER_URL, timeout=settings.request_timeout_seconds,
                     max_retries=0) as client:
+            if on_send:
+                on_send()
             response = client.chat.completions.create(
                 model=settings.llm_model, temperature=0, extra_body=extra_body,
                 max_tokens=min(settings.llm_max_output_tokens, quote.max_completion_tokens),

@@ -19,10 +19,10 @@ from sqlalchemy import (
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Mapped, Mapper, mapped_column
 
-from .models import Base, utc_now
+from .models import Base, VersionedSettings, utc_now
 
 
-class PortfolioRiskProfile(Base):
+class PortfolioRiskProfile(VersionedSettings, Base):
     __tablename__ = "portfolio_risk_profiles"
 
     id: Mapped[int] = mapped_column(primary_key=True, default=1)
@@ -32,7 +32,7 @@ class PortfolioRiskProfile(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
-class SecurityRiskProfile(Base):
+class SecurityRiskProfile(VersionedSettings, Base):
     __tablename__ = "security_risk_profiles"
 
     id: Mapped[int] = mapped_column(primary_key=True)

@@ -51,6 +51,8 @@ def _kind(fact: ResearchFinancialFact) -> str:
         return "quarter"
     if 330 <= days <= 380:
         return "annual"
+    if 170 <= days <= 195:
+        return "half_year"
     if 150 <= days <= 200 or 240 <= days <= 290:
         return "ytd"
     return "unknown"
@@ -113,7 +115,7 @@ def _ttm(facts: list[ResearchFinancialFact], concept: str) -> dict[str, Any]:
                 }
     annuals = [item for item in facts if _kind(item) == "annual"]
     ytds = sorted(
-        (item for item in facts if _kind(item) in {"quarter", "ytd"}),
+        (item for item in facts if _kind(item) in {"quarter", "half_year", "ytd"}),
         key=lambda item: item.period_end,
         reverse=True,
     )
@@ -240,6 +242,19 @@ def _known_unit(value: Any) -> bool:
     )
 
 
+def missing_expectation_basis(metric: str, unit: str | None) -> list[str]:
+    text = str(unit or "").strip()
+    currency, _, per_share = text.partition("/")
+    missing = []
+    if not _known_unit(currency):
+        missing.append("报告币种")
+    if metric.lower() == "eps" and not _known_unit(per_share):
+        missing.append("每股口径")
+    if not missing and not _known_unit(text):
+        missing.append("金额单位")
+    return missing
+
+
 def _surprises(
     calendars: list[ResearchCalendarRevision],
     expectations: list[ResearchExpectation],
@@ -278,8 +293,27 @@ def _surprises(
                 "actual_published_at": event.details.get(f"{metric}_published_at")
                 or event.details.get("actual_published_at"),
             }
-            if not period or not _known_unit(unit):
-                item["reason"] = "实际值缺少明确财务期间或报告单位，不能推定为证券报价币种"
+            matching = [row for row in expectations if row.event_key == event_key
+                        and row.metric.lower() == metric and (not period or not row.financial_period
+                                                               or row.financial_period == period)]
+            if matching:
+                recorded = max(matching, key=lambda row: (
+                    row.is_pre_release, _utc(row.observed_at), row.id,
+                ))
+                missing = missing_expectation_basis(metric, recorded.unit)
+                item.update(expectation_status="missing_basis" if missing else "recorded",
+                            recorded_expectation={"value": recorded.value, "unit": recorded.unit,
+                                                  "financial_period": recorded.financial_period,
+                                                  "is_pre_release": recorded.is_pre_release},
+                            missing_fields=missing)
+                if missing:
+                    item["reason"] = "预期存在但缺单位口径 · " + "、".join(missing)
+            missing_actual = missing_expectation_basis(metric, unit)
+            if not period:
+                missing_actual.append("财务期间")
+            if missing_actual:
+                item["reason"] = (item["reason"] + "。" if matching else "") + (
+                    "实际值待核对报告单位或期间 · " + "、".join(missing_actual))
                 result.append(item)
                 continue
             actual_records = [
@@ -297,7 +331,7 @@ def _surprises(
                     expected.event_key != event_key
                     or expected.metric.lower() != metric
                     or expected.financial_period != period
-                    or not _known_unit(expected.unit)
+                    or missing_expectation_basis(metric, expected.unit)
                     or expected.unit != unit
                     or not expected.is_pre_release
                     or origin is None
@@ -330,6 +364,11 @@ def _surprises(
                 item.update(
                     {
                         "status": "available",
+                        "expectation_status": "comparable", "missing_fields": [],
+                        "recorded_expectation": {
+                            "value": expected.value, "unit": expected.unit,
+                            "financial_period": period, "is_pre_release": True,
+                        },
                         "expected": expected.value,
                         "difference": delta,
                         "surprise_pct": delta / abs(expected.value) * 100

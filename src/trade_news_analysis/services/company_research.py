@@ -24,7 +24,7 @@ from ..models import Security, utc_now
 from ..research_data_models import ResearchFinancialFact
 from .company_financials import build_fundamentals, latest_period, utc
 
-RULE_VERSION = "company-fundamentals-v1"
+RULE_VERSION = "company-fundamentals-v2"
 MetricKey = Literal["revenue", "net_income", "operating_cash_flow", "diluted_shares"]
 
 
@@ -286,7 +286,7 @@ def read_company_research_batch(
     for security in securities:
         profile = _profile(profile_rows[security.id])
         fundamentals = build_fundamentals(
-            facts[security.id], fund=_fund(security, profile["payload"]),
+            facts[security.id], fund=_fund(security, profile["payload"]), market=security.market,
         )
         research = {
             "security_id": security.id, "symbol": security.symbol, "rule_version": RULE_VERSION,
@@ -305,6 +305,12 @@ def read_company_research_batch(
                     "changes": item.payload.get("changes", {}).get("items", []),
                     "thesis_status": item.payload.get("thesis", {}).get("status")}
                    for item in prior]
+        periods = (latest_period(metric) for metric in fundamentals["metrics"])
+        research["comparison_evidence_at"] = max((
+            point["available_at"] for period in periods if period.get("comparison_basis")
+            and period[period["comparison_basis"]]["status"] == "available"
+            for point in (period["latest"], period[period["comparison_basis"]]["baseline"])
+        ), default=None)
         research.update(history=history, latest_snapshot=history[0] if history else None,
                         changes=_changes(research, prior[0] if prior else None))
         result[security.id] = research

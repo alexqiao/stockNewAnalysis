@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -11,7 +12,7 @@ from sqlalchemy import select
 from trade_news_analysis.config import Settings
 from trade_news_analysis.db import SessionFactory
 from trade_news_analysis.models import Article, Event, IngestionRun, Security
-from trade_news_analysis.services.analysis import pending_analysis_predicate
+from trade_news_analysis.services.analysis import build_event_prompt, pending_analysis_predicate
 from trade_news_analysis.services.analysis_window import (
     batch_news_window,
     event_news_window,
@@ -25,6 +26,7 @@ from trade_news_analysis.services.sources import (
     SecEdgarFilingsSource,
     SecTickerDirectory,
     TushareNewsSource,
+    YFinanceTickerSource,
     build_default_sources,
 )
 
@@ -83,7 +85,9 @@ def test_finnhub_company_news_uses_header_key_and_filters_lookback(
     assert calls[0][1]["X-Finnhub-Token"] == "secret-key"
 
 
-def test_sec_edgar_emits_only_recent_material_filings(settings: Settings) -> None:
+def test_sec_edgar_emits_only_recent_material_filings(
+    settings: Settings, session_factory: SessionFactory,
+) -> None:
     def fake_fetcher(url: str, _timeout: float, _headers: dict[str, str]) -> Any:
         if url.endswith("company_tickers.json"):
             return {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}}
@@ -131,6 +135,36 @@ def test_sec_edgar_emits_only_recent_material_filings(settings: Settings) -> Non
     assert result.articles[0].url.endswith("/000032019326000001/aapl-8k.htm")
     assert "material supply agreement" in result.articles[0].summary
     assert result.articles[0].raw_data["document_loaded"] is True
+    with session_factory() as session:
+        _, event_id = IngestionService(session_factory, settings)._persist_article(
+            session, result.articles[0],
+        )
+        event = session.get(Event, event_id)
+        assert event
+        prompt = build_event_prompt(event)
+        assert '"basis": "sec_filer"' in prompt and '"cik": "320193"' in prompt
+        assert '"symbol": "AAPL"' in prompt
+        article = event.article_links[0].article
+        article.raw_data = {k: v for k, v in article.raw_data.items() if k != "issuer_hints"}
+        assert '"cik": "320193"' in build_event_prompt(event)
+
+
+def test_yahoo_feed_and_related_tickers_reach_discovery(
+    settings: Settings, session_factory: SessionFactory,
+) -> None:
+    stock = SimpleNamespace(news=[{"title": "Supply agreement", "relatedTickers": ["MSFT"]}])
+    article, = YFinanceTickerSource(apple(), stock_factory=lambda _: stock).fetch().articles
+    with session_factory() as session:
+        _, event_id = IngestionService(session_factory, settings)._persist_article(session, article)
+        event = session.get(Event, event_id)
+        assert event
+        prompt = build_event_prompt(event)
+        assert '"basis": "yahoo_feed"' in prompt and '"symbol": "AAPL"' in prompt
+        assert '"symbol": "MSFT", "basis": "yahoo_related"' in prompt
+        event.article_links[0].article.raw_data = {
+            "content": {"finance": {"stockTickers": [{"symbol": "MSFT"}]}},
+        }
+        assert '"symbol": "MSFT", "basis": "yahoo_related"' in build_event_prompt(event)
 
 
 def test_gdelt_company_query_normalizes_compact_timestamp(settings: Settings) -> None:

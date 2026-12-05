@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,6 +12,7 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from trade_news_analysis.db import SessionFactory
 from trade_news_analysis.models import Article, Event, EventArticle, EventSecurityImpact
+from trade_news_analysis.services.pe_analysis import default_assumptions
 from trade_news_analysis.services.research_workflow import (
     claim_page,
     list_claims,
@@ -25,6 +28,74 @@ from .test_research_workflow import NOW, generic_plan, saved_post, security_id, 
 
 decisions_client = api_fixtures.decisions_client
 decision_security = api_fixtures.decision_security
+
+
+@pytest.mark.parametrize("editor", ["pe", "portfolio", "security"])
+def test_settings_reject_stale_draft_and_advance_legacy_writes(
+    decisions_client: TestClient, decision_security: tuple[int, int], editor: str,
+) -> None:
+    sid, _ = decision_security
+    client = decisions_client
+    paths = {
+        "pe": f"/api/v1/securities/{sid}/pe-analysis", "portfolio": "/api/v1/research/portfolio",
+        "security": f"/api/v1/research/securities/{sid}/risk",
+    }
+    path = paths[editor]
+
+    def payload(value: int) -> dict:
+        if editor == "pe":
+            return {"assumptions": default_assumptions(), "overrides": {"price": value}}
+        return {"total_value" if editor == "portfolio" else "stop_price": value}
+
+    if editor == "pe":
+        revision = client.get(path).json()["revision"]
+    else:
+        inputs = client.get(f"/api/v1/research/securities/{sid}").json()["risk_inputs"]
+        revision = inputs[f"{editor}_revision"]
+    assert revision == 0
+    first = client.put(path, json={**payload(25), "expected_revision": revision})
+    assert first.json()["revision"] == 1
+    conflict = client.put(path, json={**payload(75), "expected_revision": revision})
+    assert conflict.status_code == 409
+    latest = conflict.json()["detail"]["latest"]
+    assert latest["revision"] == 1
+    assert (latest["overrides"]["price"] if editor == "pe" else
+            latest["total_value" if editor == "portfolio" else "stop_price"]) == 25
+    assert client.put(path, json={**payload(75), "expected_revision": 1}).json()["revision"] == 2
+    assert client.put(path, json=payload(95)).json()["revision"] == 3
+    page = client.get(f"/securities/{sid}" if editor == "pe" else f"/research?security_id={sid}")
+    assert 'data-revision="3"' in page.text
+
+
+def test_watchlist_revision_survives_empty_list_and_reordering(
+    decisions_client: TestClient,
+) -> None:
+    client, path = decisions_client, "/api/v1/watchlist"
+    original = client.get(path)
+    ids = [item["security_id"] for item in original.json()]
+    assert original.headers["X-Watchlist-Revision"] == "0"
+    empty = client.put(path, json={"items": [], "expected_revision": 0})
+    assert empty.json() == [] and empty.headers["X-Watchlist-Revision"] == "1"
+    draft = [{"security_id": sid} for sid in reversed(ids)]
+    stale = client.put(path, json={"items": draft, "expected_revision": 0})
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["latest"] == {"items": [], "revision": 1}
+    saved = client.put(path, json={"items": draft, "expected_revision": 1})
+    assert saved.headers["X-Watchlist-Revision"] == "2"
+    assert [row["security_id"] for row in saved.json()] == ids[::-1]
+    assert 'data-revision="2"' in client.get("/watchlist").text
+    assert client.put(path, json={"items": draft}).headers["X-Watchlist-Revision"] == "3"
+
+
+def test_simultaneous_first_portfolio_saves_have_one_winner(decisions_client: TestClient) -> None:
+    start = Barrier(2)
+    def save(value: int) -> int:
+        start.wait(timeout=5)
+        return decisions_client.put("/api/v1/research/portfolio", json={
+            "total_value": value, "expected_revision": 0,
+        }).status_code
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(save, (100, 200))) == [200, 409]
 
 
 def test_api_requires_revision_and_rejects_stale_task_without_audit(

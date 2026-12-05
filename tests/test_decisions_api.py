@@ -14,7 +14,9 @@ from trade_news_analysis.config import Settings
 from trade_news_analysis.db import SessionFactory
 from trade_news_analysis.main import create_app
 from trade_news_analysis.models import (
+    Article,
     Event,
+    EventArticle,
     EventSecurityImpact,
     EventTheme,
     Security,
@@ -137,6 +139,27 @@ def ready_watchlist(client: TestClient, security_id: int, holding_status: str) -
     assert summary["price_as_of"] is not None
     assert summary["price_provenance"] == "manual"
     return summary
+
+
+def test_decision_and_security_page_render_selected_horizon_anchors(
+    decisions_client: TestClient, decision_security: tuple[int, int],
+    session_factory: SessionFactory,
+) -> None:
+    security_id, impact_id = decision_security
+    anchors = {"affected_line_item": "营业收入（合同）", "exposure_basis": "已披露合同总额",
+               "applicable_period": "2026年三季度", "falsification_trigger": "客户撤销订单",
+               "missing_key_variable": "合同验收比例"}
+    with session_factory() as session:
+        impact = session.get(EventSecurityImpact, impact_id)
+        assert impact
+        impact.impacts = {**impact.impacts, "5": {**impact.impacts["5"], **anchors}}
+        session.commit()
+    path = f"/securities/{security_id}"
+    result = decisions_client.get(f"/api/v1{path}").json()
+    assert result["judgment"]["strategy"]["execution"]["brief"]["financial_anchors"] == anchors
+    page = decisions_client.get(path).text
+    assert all(value in page for value in anchors.values())
+    assert "合同验收比例" not in decisions_client.get(f"{path}?horizon=1").text
 
 
 def test_action_plan_exposes_neutral_event_checks_and_horizon_on_page(
@@ -509,3 +532,106 @@ def test_x_single_post_links_find_older_posts_and_respect_filters(
     )
     assert ignored_page.status_code == 200
     assert {post["id"] for post in ignored_page.context["posts"]} == ignored_ids
+
+
+def test_empty_evidence_snapshot_is_a_coverage_gap_and_balanced_evidence_is_neutral(
+    decisions_client: TestClient, decision_security: tuple[int, int],
+    session_factory: SessionFactory,
+) -> None:
+    security_id, impact_id = decision_security
+    published = datetime.now(UTC) - timedelta(hours=1)
+    with session_factory() as session:
+        snap = session.scalars(select(SecuritySignalSnapshot).where(
+            SecuritySignalSnapshot.security_id == security_id, SecuritySignalSnapshot.horizon == 5,
+        ).order_by(SecuritySignalSnapshot.id.desc())).first()
+        impact = session.get(EventSecurityImpact, impact_id)
+        event = Event(event_key="opposing-disclosure", status="complete", title="订单取消",
+                      occurred_at=datetime.now(UTC))
+        session.add(event)
+        session.flush()
+        article_ids = []
+        for source_event in (impact.event, event):
+            article = Article(fingerprint=source_event.event_key, story_cluster_id="coverage-test",
+                              source="Wire", canonical_url=f"https://example.test/{source_event.id}",
+                              title=source_event.title, published_at=published)
+            session.add(article)
+            session.flush()
+            session.add(EventArticle(event_id=source_event.id, article_id=article.id))
+            article_ids.append(article.id)
+        session.add(EventSecurityImpact(event_id=event.id, security_id=security_id,
+                                        status="complete", impacts={"5": {"direction": "bearish"}}))
+        snap.evidence_event_ids = [impact.event_id, event.id]
+        snap.direction = "neutral"
+        session.commit()
+        snapshot_id = snap.id
+    endpoint = f"/api/v1/securities/{security_id}"
+    covered = decisions_client.get(endpoint).json()["analysis_coverage"]
+    assert covered["status"] == "covered" and "中性" in covered["label"]
+    assert set(covered["strongest_by_direction"]) == {"bullish", "bearish"}
+    watch = decisions_client.get("/watchlist").text
+    assert "近期事件 · 订单取消" in watch and f"事件报道 {published.date()}" in watch
+    with session_factory() as session:
+        for identifier in article_ids:
+            session.get(Article, identifier).published_at = published - timedelta(days=8)
+        session.commit()
+    old = decisions_client.get(endpoint).json()["analysis_coverage"]
+    assert old["recent_effective_impacts"] == 0 and old["evidence_count"] == 2
+    assert "缺覆盖" in old["label"] and "中性" not in old["label"]
+    with session_factory() as session:
+        for identifier in article_ids:
+            session.get(Article, identifier).published_at = published
+        session.get(SecuritySignalSnapshot, snapshot_id).evidence_event_ids = []
+        session.commit()
+    gap = decisions_client.get(endpoint).json()["analysis_coverage"]
+    assert gap["status"] == "no_recent_evidence" and gap["last_effective_at"]
+    assert "缺覆盖" in gap["label"] and "中性" not in gap["label"]
+
+
+def test_pe_basis_form_unlocks_automatic_amounts_without_reentering_them(
+    decisions_client: TestClient, decision_security: tuple[int, int],
+    session_factory: SessionFactory,
+) -> None:
+    from bs4 import BeautifulSoup
+
+    from trade_news_analysis.services.pe_analysis import default_assumptions, get_or_create_profile
+
+    security_id, _ = decision_security
+    with session_factory() as session:
+        profile = get_or_create_profile(session, session.get(Security, security_id))
+        profile.source_fiscal_year = datetime.now(UTC).year - 1
+        profile.source_price, profile.source_shares_outstanding = 20, 100
+        profile.source_revenue, profile.source_net_income = 1000, 100
+        profile.assumptions = [{**row, "revenue_growth": 0, "net_income_growth": 0}
+                               for row in default_assumptions()]
+        session.commit()
+    endpoint = f"/api/v1/securities/{security_id}/pe-analysis"
+    initial = decisions_client.get(endpoint).json()
+    assert initial["status"] == "basis_unknown"
+    basis = {"reporting_currency": "CNY", "quote_currency": "USD", "amount_unit": "units",
+             "share_count_type": "current_outstanding", "share_count_unit": "ordinary",
+             "net_income_basis": "common_stockholders", "quote_share_unit": "adr", "adr_ratio": 2,
+             "fx_rate": .15, "fx_date": "2025-12-31", "fx_source": "年报折算",
+             "basis_note": "已核对存托协议"}
+    section = BeautifulSoup(decisions_client.get(endpoint + "/section").text, "html.parser")
+    assert not section.html and set(basis) <= {e["data-basis-field"] for e in section.select(
+        "[data-basis-field]")}
+    saved = decisions_client.put(endpoint, json={
+        "override_basis": basis, "basis_scope": "all_inputs", "assumptions": initial["assumptions"],
+    })
+    assert saved.status_code == 200
+    result = saved.json()
+    assert result["status"] == "ready" and result["valuation"]["eps"] == pytest.approx(.3)
+    assert result["effective_inputs"]["net_income"]["provenance"] == "auto"
+    persisted = decisions_client.get(endpoint).json()["override_basis"]
+    assert persisted["basis_note"] == basis["basis_note"]
+    assert decisions_client.put(endpoint, json={"assumptions": initial["assumptions"]}).json()[
+        "status"] == "ready"
+    assert decisions_client.put(endpoint, json={
+        "overrides": {"price": 42}, "assumptions": initial["assumptions"],
+    }).status_code == 200
+    original_date = decisions_client.get(endpoint).json()["comparison_price"]["as_of"]
+    cleared = decisions_client.put(endpoint, json={
+        "override_basis": None, "assumptions": initial["assumptions"],
+    }).json()
+    assert cleared["status"] == "basis_unknown" and cleared["overrides"]["price"] == 42
+    assert cleared["comparison_price"]["as_of"] == original_date

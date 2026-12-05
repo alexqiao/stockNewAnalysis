@@ -68,7 +68,7 @@
     const coverage = payload.coverage || {};
     meta.textContent = '来源：' + (payload.source || 'Yahoo Finance') +
       ' · 币种：' + (payload.currency || '未知') + ' · 时区：' + (payload.timezone || '未知') +
-      ' · 最新交易日：' + (payload.latest_trade_date || '尚无') +
+      ' · 行情截止日：' + (payload.latest_trade_date || '尚无') +
       ' · 历史：' + (coverage.start || '—') + ' 至 ' + (coverage.end || '—') +
       ' · 最近成功采集：' + formatTime(payload.last_success_at) +
       ' · 最近尝试：' + formatTime(payload.last_attempt_at);

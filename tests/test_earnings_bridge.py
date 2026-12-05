@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -10,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from trade_news_analysis.earnings_models import EventEarningsRevision
 from trade_news_analysis.models import Event, EventSecurityImpact, Security
+from trade_news_analysis.research_data_models import ResearchDisclosure, ResearchFinancialFact
 from trade_news_analysis.services.earnings_bridge import (
     EarningsConflict,
     EarningsScenario,
@@ -57,6 +59,71 @@ def earnings_pair(session: Session) -> tuple[int, int]:
     session.add(EventSecurityImpact(event_id=event.id, security_id=security.id, status="complete"))
     session.commit()
     return event.id, security.id
+
+
+def test_attributed_disclosure_prefills_only_supported_layers(
+    session: Session, earnings_pair: tuple[int, int],
+) -> None:
+    eid, sid = earnings_pair
+    event = session.get(Event, eid)
+    assert event
+    event.fact_source_url = url = "https://www.sec.gov/Archives/contract"
+    stamp = datetime(2025, 8, 1, tzinfo=UTC)
+    disclosure = ResearchDisclosure(
+        fingerprint="order-filing", security_id=sid, source="manual_official", source_url=url,
+        title="合同", published_at=stamp, available_at=stamp, observed_at=stamp,
+        excerpt="合同总额：USD 1,000；本公司份额：50%",
+    )
+    session.add(disclosure)
+    session.flush()
+    initial = get_earnings_scenario(session, eid, sid)
+    assert initial["revision"] == 0
+    assert initial["scenario"]["contract_amount"]["source_url"] == url
+    assert initial["contract_stages"]["attributable_amount"] == (500, 500)
+    assert initial["outputs"]["revenue"] is None
+    disclosure.excerpt += (
+        "；本期间收入确认比例：20%；收入确认期间：2025-01-01 至 2025-06-30；合同归母净利率：15%"
+    )
+    facts = [("Revenue", "USD", 2000), ("AdjustedWeightedAverageShares", "shares", 100)]
+    for concept, unit, value in facts:
+        session.add(ResearchFinancialFact(fingerprint=concept, security_id=sid, source_url=url,
+                    source="sec_companyfacts", concept=concept, unit=unit, value=value,
+                    period_start=date(2025, 1, 1), period_end=date(2025, 6, 30),
+                    available_at=stamp, observed_at=stamp))
+    session.flush()
+    result = get_earnings_scenario(session, eid, sid)
+    assert result["status"] == "partial" and result["revision"] == 0
+    assert result["outputs"]["net_profit"] == (15, 15)
+    assert result["outputs"]["eps"] == pytest.approx((0.15, 0.15))
+    assert result["outputs"]["incremental_eps"] is None
+    assert result["scenario"]["diluted_shares"]["source_url"] == url
+    assert session.scalar(select(func.count(EventEarningsRevision.id))) == 0
+
+
+def test_financial_filing_prefill_uses_only_the_linked_issuer_and_period(
+    session: Session, earnings_pair: tuple[int, int],
+) -> None:
+    eid, sid = earnings_pair
+    event = session.get(Event, eid)
+    assert event
+    url = "https://www.sec.gov/Archives/example/report.htm"
+    event.fact_source_url, event.financial_period = url, "2025-06-30"
+    other = Security(market="US", exchange="NYSE", symbol="OTHER", name="Other issuer")
+    session.add(other)
+    session.flush()
+    stamp = datetime(2025, 8, 1, tzinfo=UTC)
+    for security_id, end, value in [(sid, 2024, 80), (sid, 2025, 100), (other.id, 2025, 200)]:
+        session.add(ResearchFinancialFact(
+            fingerprint=f"{security_id}-{end}", source="sec_companyfacts", security_id=security_id,
+            source_url=url, concept="AdjustedWeightedAverageShares", value=value, unit="shares",
+            period_start=date(end, 1, 1), period_end=date(end, 6, 30),
+            available_at=stamp, observed_at=stamp,
+        ))
+    result = get_earnings_scenario(session, eid, sid)
+    assert result["scenario"]["period_start"] == "2025-01-01"
+    assert result["scenario"]["diluted_shares"]["low"] == 100
+    assert result["scenario"]["contract_amount"]["basis"] == "unknown"
+    assert result["outputs"]["eps"] is None
 
 
 def test_intervals_include_losses_and_variable_share_denominators() -> None:

@@ -31,6 +31,8 @@ from ..research_data_models import (
     ResearchFinancialFact,
     ResearchSourceState,
 )
+from ..schemas import HKFinancialReport
+from .company_financials import MONEY_UNITS, PERIOD_LABELS, duration_kind
 from .market_research import number, utc
 from .providers import TushareClient
 from .research_data import upsert_calendar
@@ -448,6 +450,41 @@ def _prepare_finnhub(
     )
 
 
+def _finnhub_unit(row: dict[str, Any], metric: str, observation: str) -> str:
+    prefix = f"{metric}{observation}"
+    unit = str(row.get(f"{prefix}Unit") or row.get(f"{metric}_unit")
+               or row.get(f"{metric}Unit") or "").strip()
+    currency = (row.get(f"{prefix}Currency") or row.get(f"{metric}Currency")
+                or row.get("reportingCurrency") or row.get("reporting_currency")
+                or row.get("currency"))
+    code = str(currency or "").strip().upper()
+    code = code if re.fullmatch(r"[A-Z]{3}", code) else "unknown"
+    if metric == "eps":
+        basis = str(row.get(f"{prefix}Basis") or row.get("epsBasis") or row.get("eps_basis")
+                    or row.get("per_share_basis") or "").strip()
+        if "/" in unit:
+            explicit_code, denominator = (part.strip() for part in unit.split("/", 1))
+            if explicit_code and explicit_code.casefold() != "unknown":
+                code = explicit_code.upper()
+        elif unit.upper() in MONEY_UNITS:
+            code, denominator = unit.upper(), ""
+        else:
+            denominator = unit
+        if basis and basis.casefold() not in denominator.casefold():
+            denominator = (f"{basis} {denominator}" if denominator.casefold() not in {"", "unknown"}
+                           else basis)
+        return f"{code}/{denominator or 'unknown'}" if unit or basis or currency else "unknown"
+    scale = row.get(f"{prefix}Scale") or row.get("revenueScale")
+    if unit:
+        if unit.upper() in MONEY_UNITS:
+            code = unit.upper()
+        elif unit.lower().removesuffix("s") in {"million", "billion", "thousand"}:
+            return f"{code} {unit.lower()}"
+        else:
+            return unit
+    return f"{code} {scale}" if scale else code
+
+
 def _save_finnhub(
     session: Session, security: Security, rows: list[Any], path: str, now: datetime,
     *, dividends: bool,
@@ -457,11 +494,11 @@ def _save_finnhub(
         day = _date(item.get("date"))
         if day is None:
             continue
-        period = (
+        period = str(item.get("financial_period") or item.get("period") or (
             f"{item.get('year')}Q{item.get('quarter')}"
             if item.get("year") and item.get("quarter")
             else ""
-        )
+        )).strip()
         key = f"finnhub:{security.id}:{path}:{period or day.isoformat()}"
         latest = session.scalar(
             select(ResearchCalendarRevision)
@@ -489,6 +526,11 @@ def _save_finnhub(
             else "https://finnhub.io/docs/api/earnings-calendar",
             details={
                 **item,
+                **({} if dividends else {
+                    "financial_period": period,
+                    **{f"{metric}_unit": _finnhub_unit(item, metric, "Actual")
+                       for metric in ("eps", "revenue")},
+                }),
                 "time_note": "仅保留提供方盘前/盘后标记，不推定具体分钟",
                 "estimate_note": "Finnhub 提供方预期，不等同纯市场一致预期",
                 "unit_note": "接口未提供可核验报告币种时单位未知；报价币种不能代替财报币种",
@@ -499,10 +541,9 @@ def _save_finnhub(
         if dividends:
             continue
         release_start = datetime.combine(day, datetime.min.time(), ZoneInfo(security.timezone))
-        for estimate_key, metric, unit in (
-            ("epsEstimate", "eps", "unknown"),
-            ("revenueEstimate", "revenue", "unknown"),
-        ):
+        for metric in ("eps", "revenue"):
+            estimate_key = f"{metric}Estimate"
+            unit = _finnhub_unit(item, metric, "Estimate")
             value = number(item.get(estimate_key))
             if value is None:
                 continue
@@ -528,6 +569,50 @@ def _save_finnhub(
     return count
 
 
+TUSHARE_STATEMENTS = {
+    "income": ("33", {"revenue": "Revenue",
+                      "n_income_attr_p": "ProfitLossAttributableToOwnersOfParent"}),
+    "cashflow": ("44", {"n_cashflow_act": "NetCashProvidedByUsedInOperatingActivities"}),
+    "balancesheet": ("36", {"total_share": "SharesOutstanding"}),
+}
+
+
+def _statement_facts(
+    security: Security, capability: str, item: dict[str, Any], now: datetime,
+) -> list[dict[str, Any]]:
+    end = _date(item.get("end_date"))
+    filed = _date(item.get("f_ann_date") or item.get("ann_date"))
+    report_type = str(item.get("report_type") or "")
+    if (not end or not filed or filed < end or end < now.date() - timedelta(days=1100)
+            or report_type not in {"1", "2", "3", "4"} or item.get("ts_code") != security.symbol
+            or (end.month, end.day) not in {(3, 31), (6, 30), (9, 30), (12, 31)}):
+        return []
+    available = datetime.combine(filed + timedelta(days=1), datetime.min.time(),
+                                 ZoneInfo("Asia/Shanghai"))
+    if available > now:
+        return []
+    single = report_type in {"2", "3"}
+    start = end.replace(month=end.month - 2 if single else 1, day=1)
+    instant = capability == "balancesheet"
+    doc, fields = TUSHARE_STATEMENTS[capability]
+    facts = []
+    for field, concept in fields.items():
+        value = number(item.get(field))
+        if value is None:
+            continue
+        facts.append({
+            "security_id": security.id, "concept": f"tushare:{concept}", "value": value,
+            "source": f"tushare_{capability}", "source_url": f"https://tushare.pro/document/2?doc_id={doc}",
+            "unit": "shares" if instant else "CNY", "period_start": None if instant else start,
+            "period_end": end, "fiscal_period": "期末" if instant else "单季" if single else "累计",
+            "form": capability, "accession": f"{security.symbol}:{filed}:{end}",
+            "available_at": available, "observed_at": now, "raw_data": item,
+            "fingerprint": _hash([security.id, capability, field, value, start, end,
+                                  filed, report_type]),
+        })
+    return facts
+
+
 def _prepare_tushare(
     security: Security,
     settings: Settings,
@@ -538,8 +623,57 @@ def _prepare_tushare(
     client = TushareClient(
         settings.tushare_token.get_secret_value(), settings.request_timeout_seconds
     )
-    rows = client.query(capability, {"ts_code": security.symbol})
+    params = {"ts_code": security.symbol}
+    if capability in TUSHARE_STATEMENTS:
+        params["start_date"] = (now.date() - timedelta(days=1100)).strftime("%Y%m%d")
+        fields = ",".join(("ts_code", "ann_date", "f_ann_date", "end_date", "report_type",
+                           *TUSHARE_STATEMENTS[capability][1]))
+        rows = client.query(capability, params, fields)
+    else:
+        rows = client.query(capability, params)
     return partial(_save_tushare, security=security, rows=rows, now=now, capability=capability)
+
+
+def register_hk_report(
+    session: Session, disclosure: ResearchDisclosure, report: HKFinancialReport | None,
+) -> None:
+    title = disclosure.title
+    named_kind = None
+    interim = (r"中期(?:報告|报告|業績|业绩)|半年度?(?:報告|报告)|半年[報报]"
+               r"|\b(?:interim|half[- ]year(?:ly)?) (?:report|results)")
+    if re.search(interim, title, re.I):
+        named_kind = "half_year"
+    elif re.search(r"年度(?:報告|报告|業績|业绩)|年報|年报|annual (?:report|results)", title, re.I):
+        named_kind = "annual"
+    if report is None:
+        if named_kind:
+            disclosure.form = PERIOD_LABELS[named_kind] + "报告"
+        return
+    kind = duration_kind((report.period_end - report.period_start).days + 1)
+    known = disclosure.published_at or disclosure.available_at
+    if (kind not in {"half_year", "annual"} or (named_kind and named_kind != kind)
+            or report.period_end > known.date() or not disclosure.excerpt):
+        raise ValueError("请核对港股原文摘录、报告类别及实际半年或全年起止日")
+    assert kind is not None
+    disclosure.form = PERIOD_LABELS[kind] + "报告"
+    facts = []
+    concepts = {"revenue": "Revenue", "net_income": "ProfitLossAttributableToOwnersOfParent",
+                "operating_cash_flow": "CashFlowsFromUsedInOperatingActivities",
+                "diluted_shares": "AdjustedWeightedAverageShares"}
+    for key, value in report.model_dump(exclude={"currency", "period_start", "period_end"},
+                                        exclude_none=True).items():
+        concept = "hkex:" + concepts[key]
+        unit = "shares" if key == "diluted_shares" else report.currency
+        facts.append({
+            "fingerprint": _hash([disclosure.fingerprint, concept, unit, report.period_start,
+                                  report.period_end, value]), "security_id": disclosure.security_id,
+            "source": "hkex_manual", "source_url": disclosure.source_url, "concept": concept,
+            "value": value, "unit": unit, "period_start": report.period_start,
+            "period_end": report.period_end, "fiscal_period": kind, "form": disclosure.form,
+            "available_at": known, "observed_at": datetime.now(UTC),
+            "accession": str(disclosure.id), "raw_data": {"excerpt": disclosure.excerpt},
+        })
+    _save_financial_facts(session, facts)
 
 
 def _save_tushare(
@@ -548,6 +682,9 @@ def _save_tushare(
     count = 0
     facts: list[dict[str, Any]] = []
     for item in rows:
+        if capability in TUSHARE_STATEMENTS:
+            facts.extend(_statement_facts(security, capability, item, now))
+            continue
         if capability == "fina_indicator":
             end, filed = _date(item.get("end_date")), _date(item.get("ann_date"))
             if end is None or filed is None or end < now.date() - timedelta(days=1100):
@@ -700,7 +837,8 @@ def refresh_research_data(
                     )
                 )
         elif security.market == "A":
-            for capability in ("disclosure_date", "dividend", "fina_indicator"):
+            capabilities = ("disclosure_date", "dividend", "fina_indicator", *TUSHARE_STATEMENTS)
+            for capability in capabilities:
                 reports.append(
                     _run_source(
                         session,

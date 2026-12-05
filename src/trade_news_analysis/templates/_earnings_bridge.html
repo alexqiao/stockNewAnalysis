@@ -1,4 +1,8 @@
 {% macro earnings_result(state) %}
+{% if not state.revision and (state.scenario.period_note or state.scenario.contract_amount.basis == 'reported' or state.scenario.reporting_currency) %}<p>已按归属原文或财报预填，请核对期间与口径后保存。</p>{% endif %}
+{% for key, label in [('contract_amount','合同总额'), ('attributable_amount','归属公司的合同额')] %}
+{% if state.contract_stages and state.contract_stages.get(key) %}<p>{{ label }} · {{ '%.6g'|format(state.contract_stages[key][0]) }} 至 {{ '%.6g'|format(state.contract_stages[key][1]) }} {{ state.contract_stages.currency }}</p>{% endif %}
+{% endfor %}
 <p><strong>{{ {'complete': '输入完整的情景', 'partial': '部分可测算', 'incomplete': '输入待补充', 'stale': '依据变化，需复核'}.get(state.status, state.status) }}</strong> · {{ state.scenario.financial_period or '财务期间未知' }} · {{ state.currency or '币种未知' }}</p>
 {% for key, label in [('revenue', '期间收入贡献'), ('net_profit', '归母净利润贡献'), ('eps', '每股收益贡献'), ('incremental_revenue', '新增收入'), ('incremental_net_profit', '新增归母净利润'), ('incremental_eps', '新增 EPS')] %}
 <p>{{ label }}：{% if state.outputs[key] is not none %}{{ '%.6g'|format(state.outputs[key][0]) }} 至 {{ '%.6g'|format(state.outputs[key][1]) }} {{ state.currency }}{{ '/股' if 'eps' in key else '' }}{% else %}未知{% endif %}</p>
@@ -34,7 +38,7 @@
         {% set value = state.scenario[key] %}
         <fieldset data-earnings-input="{{ key }}"><legend>{{ label }}</legend>
           <div class="pe-input-grid">
-            <label>依据类型<select name="{{ key }}.basis"><option value="unknown"{% if value.basis == 'unknown' %} selected{% endif %}>未知</option><option value="reported"{% if value.basis == 'reported' %} selected{% endif %}>已披露（人工核对）</option><option value="assumed"{% if value.basis == 'assumed' %} selected{% endif %}>情景假设</option></select></label>
+            <label>依据类型<select name="{{ key }}.basis"><option value="unknown"{% if value.basis == 'unknown' %} selected{% endif %}>未知</option><option value="reported"{% if value.basis == 'reported' %} selected{% endif %}>已披露（附出处）</option><option value="assumed"{% if value.basis == 'assumed' %} selected{% endif %}>情景假设</option></select></label>
             <label>下限<input type="number" step="any" name="{{ key }}.low" value="{{ value.low if value.low is not none else '' }}"></label>
             <label>上限<input type="number" step="any" name="{{ key }}.high" value="{{ value.high if value.high is not none else '' }}"></label>
           </div>

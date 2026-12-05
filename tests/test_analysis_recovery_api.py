@@ -36,6 +36,7 @@ def test_preview_and_request_validation_are_read_only(
             assert client.get(f"{PREFIX}/preview", params={"limit": limit}).status_code == 422
         assert client.get(f"{PREFIX}/preview", params={"mode": "all"}).status_code == 422
         for body in (
+            {"idempotency_key": "without-preview", "mode": "failed"},
             {"selections": [], "idempotency_key": "test"},
             {"selections": selection(event), "idempotency_key": "test", "max_events": 101},
             {"selections": [{"event_id": event.id}], "idempotency_key": "test"},
@@ -257,3 +258,63 @@ def test_recent_stale_api_previews_and_durably_queues_all_recent_stale_news(
         assert client.get(f"{PREFIX}/batches").json()["items"][0]["mode"] == "recent_stale"
     session.expire_all()
     assert event.status == "complete" and event.analysis_stale and event.analysis_attempts == 3
+
+
+def test_recent_pending_recovers_unlinked_news_and_excludes_old_or_processed(
+    session: Session, session_factory: SessionFactory, settings: Settings,
+) -> None:
+    from .test_analysis import add_pending_event
+
+    pending = add_pending_event(session)
+    old = failed_event(session, age=10, linked=False)
+    old.status = "pending"
+    failed_event(session)
+    session.commit()
+    settings = settings.model_copy(update={"research_refresh_enabled": False})
+    coordinator = PipelineCoordinator(session_factory, settings,
+                                      analyzer=EventAnalyzer(settings, completion=completion))
+    with TestClient(create_app(settings, session_factory, coordinator)) as client:
+        preview = client.get(f"{PREFIX}/preview", params={"mode": "recent_pending"}).json()
+        assert [row["event_id"] for row in preview["candidates"]] == [pending.id]
+        response = client.post(f"{PREFIX}/batches", json={
+            "mode": "recent_pending", "selections": selection(pending),
+            "idempotency_key": "recent-unlinked",
+        })
+        assert response.status_code == 202
+        coordinator._recovery_future.result(10)
+        result = client.get(f"{PREFIX}/batches/{response.json()['id']}").json()
+        assert result["counts"]["completed"] == 1
+        assert client.get(f"{PREFIX}/preview", params={"mode": "recent_pending"}).json()[
+            "total_eligible"] == 0
+
+
+def test_one_click_recovery_is_bounded_and_replays_the_original_selection(
+    session: Session, session_factory: SessionFactory, settings: Settings,
+) -> None:
+    from .test_analysis import add_pending_event
+
+    favored = add_pending_event(session)
+    favored.title = "AAPL new disclosure"
+    other = failed_event(session, age=0, linked=False)
+    other.status, other.title, other.analysis_stale = "pending", "Unrelated news", False
+    session.commit()
+    settings = settings.model_copy(update={"research_refresh_enabled": False})
+    coordinator = PipelineCoordinator(session_factory, settings,
+                                      analyzer=EventAnalyzer(settings, completion=completion))
+    endpoint = f"{PREFIX}/batches"
+    body = {"mode": "recent_pending", "max_events": 1, "idempotency_key": "recover-once"}
+    with TestClient(create_app(settings, session_factory, coordinator)) as client:
+        assert "一键恢复近期待分析事件" in client.get("/status").text
+        first = client.post(endpoint, json=body)
+        assert first.status_code == 202
+        assert [row["event_id"] for row in first.json()["items"]] == [favored.id]
+        coordinator._recovery_future.result(10)
+        replay = client.post(endpoint, json=body).json()
+        assert replay["id"] == first.json()["id"] and replay["counts"]["completed"] == 1
+        assert client.post(endpoint, json={**body, "max_events": 2}).status_code == 409
+        second = client.post(endpoint, json={**body, "idempotency_key": "recover-next"}).json()
+        assert [row["event_id"] for row in second["items"]] == [other.id]
+        coordinator._recovery_future.result(10)
+        empty = client.post(endpoint, json={**body, "idempotency_key": "recover-empty"})
+        assert empty.status_code == 409 and "没有待分析事件" in empty.json()["detail"]
+        assert len(client.get(endpoint).json()["items"]) == 2

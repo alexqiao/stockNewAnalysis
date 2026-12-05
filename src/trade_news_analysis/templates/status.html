@@ -7,13 +7,26 @@
 <section class="page-heading"><p class="eyebrow">SYSTEM HEALTH</p><h1>运行状态</h1></section>
 {% if health.coverage_warning %}<div class="notice">{{ health.coverage_warning }}</div>{% endif %}
 <div class="metric-grid">
-  <div class="metric"><span>服务 / 数据可用性</span><strong>{{ health.service_status }} / {{ health.status }}</strong></div>
+  <div class="metric"><span>服务 / 数据可用性</span><strong>{{ health.service_status }} / {{ health.overall_status }}</strong></div>
   <div class="metric"><span>LLM</span><strong>{{ "已暂停" if not health.llm_enabled else ("已配置" if health.llm_configured else "未配置") }}</strong></div>
   <div class="metric"><span>Tushare</span><strong>{{ "已配置" if health.tushare_configured else "免费降级" }}</strong></div>
   <div class="metric"><span>语义聚类</span><strong>{% if not health.semantic_clustering.enabled %}未启用{% elif health.semantic_clustering.lexical_fallback %}词法回退{% else %}已启用{% endif %}</strong></div>
   <div class="metric"><span>流水线</span><strong>{{ "运行中" if health.pipeline_busy else "空闲" }}</strong></div>
   <div class="metric"><span>X 博主采集</span><strong>{% if health.x_browser_enabled %}每 {{ health.x_fetch_interval_hours }} 小时{% else %}未启用{% endif %}</strong></div>
 </div>
+{% set analysis = health.analysis %}
+{% set stages = {'window_eligible':'窗口内待处理事件', 'claimed':'本次领取事件', 'llm_called':'实际模型请求', 'candidates_matched':'匹配证券候选', 'impacts_created':'成功写入个股影响', 'failed':'未完整分析事件'} %}
+{% set reasons = {'auto_analyze_disabled':'自动分析已关闭', 'llm_disabled':'模型调用已暂停', 'llm_not_configured':'模型未配置', 'budget_exhausted':'模型预算不足', 'budget_unavailable':'预算或费用暂无法核实', 'no_eligible_events':'窗口内无可领取事件', 'completed':'本批已完成', 'analysis_failed':'事件分析失败', 'no_candidates_matched':'没有匹配到可深析的证券', 'no_new_impacts':'没有写入新的有效个股分析', 'awaiting_analysis':'等待领取', 'pipeline_failed':'流水线在分析开始前失败'} %}
+<section class="analysis-panel" id="analysis-funnel"><h2>分析漏斗</h2>
+{% if analysis.warning %}<p class="notice">{{ analysis.warning }}</p>{% endif %}
+<p>近 7 天有效个股分析 {{ analysis.recent_effective_impacts }} 条 · 最近一次有效分析 {{ analysis.last_effective_at or '暂无记录' }}</p>
+<p>当前窗口待处理 {{ analysis.window_eligible }} 个 · 最老待处理事件入库时间 {{ analysis.oldest_pending_at or '暂无' }}</p>
+{% if analysis.funnel %}<h3>最近分析批次 #{{ analysis.latest_run_id }}</h3>
+<div class="metric-grid">{% for key,label in stages.items() %}<div class="metric"><span>{{ label }}</span><strong>{{ analysis.funnel[key] }}</strong></div>{% endfor %}</div>
+<p>停止原因 {{ reasons.get(analysis.funnel.stop_reason, analysis.funnel.stop_reason) }} · 批前最老待处理事件 {{ analysis.funnel.oldest_pending_at or '暂无' }}</p>
+{% else %}<p>暂无记录漏斗的运行。</p>{% endif %}
+{% if analysis.first_blocker %}<p>首个阻塞原因 · {{ reasons.get(analysis.first_blocker, analysis.first_blocker) }}</p>{% endif %}
+</section>
 {% set budget = health.llm_budget %}
 <section class="analysis-panel">
   <h2>每日模型预算</h2>
@@ -27,9 +40,10 @@
 {% if recovery_enabled %}
 <section class="analysis-panel" id="analysis-recovery">
   <h2>重评最近 7 天新闻</h2>
-  <p>仅处理最近 7 天发布且有可用原文的报道。“近7天过期分析”覆盖全部近期新闻，无需关联自选股；“近7天失败分析”只恢复关联当前自选股的失败记录。旧事件有近期新报道时也可重评；更早报道保留历史，不自动重评。每条最多尝试 3 次，保留旧结果与本次记录。</p>
-  <label>重评范围<select id="recovery-mode"><option value="recent_stale">近7天过期分析</option><option value="failed">近7天失败分析</option></select></label>
+  <p>仅处理最近 7 天发布且有可用原文的报道。“近7天待分析事件”可领取尚未处理的近期积压。“近7天过期分析”覆盖全部近期新闻，无需关联自选股；“近7天失败分析”只恢复关联当前自选股的失败记录。旧事件有近期新报道时也可重评；更早报道保留历史，不自动重评。每条最多尝试 3 次，保留旧结果与本次记录。</p>
+  <label>重评范围<select id="recovery-mode"><option value="recent_stale">近7天过期分析</option><option value="recent_pending">近7天待分析事件</option><option value="failed">近7天失败分析</option></select></label>
   <label>本批上限<input id="recovery-limit" type="number" min="1" max="100" value="20"></label>
+  <button type="button" class="primary" id="recovery-pending">一键恢复近期待分析事件</button>
   <button type="button" class="secondary" id="recovery-preview">预览可恢复事件</button>
   <p id="recovery-message" role="status" aria-live="polite"></p>
   <div id="recovery-candidates"></div>

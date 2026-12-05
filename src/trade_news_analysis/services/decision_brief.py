@@ -153,6 +153,7 @@ def build_decision_brief(
     result = {
         "research_label": research_label,
         "research_summary": research_summary,
+        "financial_anchors": ((lead or {}).get("financial_anchors") or {}).get(str(horizon), {}),
         "execution_summary": execution_summary,
         "action": _whole(execution.get("next_action"), 40, "先核对当前行动条件"),
         "reason": _whole(reason, 90, "当前资料存在待核对条件，完整依据见展开详情。"),

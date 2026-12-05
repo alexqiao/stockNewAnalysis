@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pandas as pd
 import pytest
+from sqlalchemy import event as sql_event
 from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
@@ -600,3 +602,45 @@ def test_missing_or_invalid_legacy_window_never_falls_back_to_snapshot_time(
     assert group["record_count"] == group["missing_window_count"] == 1
     assert group["duplicates_excluded"] == group["independent_sample_count"] == 0
     assert group["direction_accuracy"] is None and outcome.payload == original
+
+
+def test_calibration_projection_matches_full_historical_records(
+    session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trade_news_analysis.services import action_evaluation
+
+    from .test_action_counterfactual import observed_provider, save_scenario
+
+    source = save_scenario(session, "buy_candidate")
+    session.add(ActionDecisionSnapshot(
+        security_id=source.security_id, horizon=source.horizon, as_of=source.as_of,
+        policy_version=source.policy_version, market=source.market, action_code=source.action_code,
+        direction=source.direction, confidence=source.confidence, dedupe_key="null-rule-version",
+        inputs={**source.inputs, "scoring_rule_version": None},
+    ))
+    evaluate_action_snapshots(session, settings, now=MATURE, provider=observed_provider())
+    for index, day in enumerate((1, 1, 10)):
+        calibration_observation(session, index, date(2026, 9, day), known_costs=index != 0,
+                                direction_correct=index != 0)
+    record(session)
+    session.flush()
+    statements = []
+
+    def record_sql(conn: Any, cursor: Any, sql: str, *args: Any) -> None:
+        statements.append(sql.lower())
+
+    engine = session.get_bind()
+    sql_event.listen(engine, "before_cursor_execute", record_sql)
+    try:
+        projected = calibration_report(session, min_samples=2, min_trade_dates=2)
+    finally:
+        sql_event.remove(engine, "before_cursor_execute", record_sql)
+    assert projected["action_counterfactual"]["complete_count"] == 2
+    full_column = re.compile(r"(?:select|,)\s*(?:action_decision_snapshots\.inputs|"
+                             r"action_evaluation_results\.payload)\s*(?:as\s+\w+\s*)?(?:,|from\b)")
+    assert not any(full_column.search(sql) for sql in statements)
+    full = list(session.execute(select(ActionDecisionSnapshot, ActionEvaluationResult).outerjoin(
+        ActionEvaluationResult, ActionEvaluationResult.snapshot_id == ActionDecisionSnapshot.id,
+    ).order_by(ActionDecisionSnapshot.as_of, ActionDecisionSnapshot.id)).tuples())
+    monkeypatch.setattr(action_evaluation, "_calibration_records", lambda _: full)
+    assert projected == calibration_report(session, min_samples=2, min_trade_dates=2)

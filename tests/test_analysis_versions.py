@@ -149,6 +149,9 @@ def test_legacy_impact_invalidates_only_on_observed_refresh_change(session: Sess
     session.add(EventSecurityImpact(event_id=event.id, security_id=security.id, status="complete"))
     session.commit()
     current = build_analysis_context(session, security.id)
+    legacy_financial = {k: v for k, v in current["financial"].items() if k != "exposure_bases"}
+    legacy_hash = material_research_hash({**current, "financial": legacy_financial})
+    assert current["material_hash"] == legacy_hash
     assert reconcile_research_inputs(
         session, previous_hashes={security.id: material_research_hash(current)},
     ) == []

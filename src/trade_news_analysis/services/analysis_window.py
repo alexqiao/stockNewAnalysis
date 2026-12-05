@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Literal, TypedDict
 
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import Select, and_, case, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -37,7 +37,7 @@ def _bounds(now: datetime | None) -> tuple[datetime, datetime]:
     return end - timedelta(days=RECENT_NEWS_DAYS), end
 
 
-def recent_news_predicate(now: datetime | None = None) -> ColumnElement[bool]:
+def _recent_articles(now: datetime | None) -> Select[tuple[int]]:
     start, end = _bounds(now)
     return select(EventArticle.event_id).join(Article).where(
         EventArticle.event_id == Event.id,
@@ -45,7 +45,15 @@ def recent_news_predicate(now: datetime | None = None) -> ColumnElement[bool]:
         Article.source != BLS_EMPLOYMENT_SOURCE,
         Article.published_at >= start,
         Article.published_at <= end,
-    ).correlate(Event).exists()
+    ).correlate(Event)
+
+
+def recent_news_predicate(now: datetime | None = None) -> ColumnElement[bool]:
+    return _recent_articles(now).exists()
+
+
+def latest_recent_news_time(now: datetime) -> ColumnElement[datetime | None]:
+    return _recent_articles(now).with_only_columns(func.max(Article.published_at)).scalar_subquery()
 
 
 def _result(

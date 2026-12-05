@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import func, or_, select
+from sqlalchemy import JSON, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
@@ -532,6 +532,57 @@ def _wilson(successes: int, n: int) -> list[float] | None:
     return [max(0.0, center - half), min(1.0, center + half)]
 
 
+def _calibration_records(
+    session: Session,
+) -> list[tuple[ActionDecisionSnapshot, ActionEvaluationResult | None]]:
+    snapshot, outcome = ActionDecisionSnapshot, ActionEvaluationResult
+    rules = ("evidence_rule_version", "freshness_rule_version", "scoring_rule_version")
+    versions = ("execution_ready", "recording_version", *rules)
+    scenario = ("recording_version", "status", "reasons")
+    result_fields = ("entry_date", "exit_date", "evaluation_version", "direction_correct_gross",
+                     "directional_benefit_pct", "absolute_return_pct", "max_drawdown_close_pct",
+                     "industry_excess_return_pct", "action_counterfactual")
+    # SQLite's multi-path extract returns one small JSON array per row, including
+    # native booleans and nested scenario results. Never materialize the frozen plan.
+    rows = session.execute(select(
+        snapshot.id, snapshot.security_id, snapshot.as_of, snapshot.market, snapshot.horizon,
+        snapshot.policy_version, snapshot.action_code, snapshot.direction, snapshot.confidence,
+        func.json_extract(snapshot.inputs, *(f"$.{key}" for key in versions),
+                          type_=JSON).label("versions"),
+        func.json_array(*(func.json_type(snapshot.inputs, f"$.{key}") for key in rules),
+                        type_=JSON).label("rule_types"),
+        func.json_extract(snapshot.inputs, *(f"$.action_counterfactual.{key}" for key in scenario),
+                          type_=JSON).label("scenario"),
+        snapshot.inputs[("signal", "components", "scoring_rule_version")].as_string()
+        .label("signal_version"),
+        func.json_type(snapshot.inputs, "$.signal.components.decision_score").label("score_type"),
+        outcome.id.label("outcome_id"),
+        func.json_extract(outcome.payload, *(f"$.{key}" for key in result_fields),
+                          type_=JSON).label("results"),
+    ).outerjoin(outcome, outcome.snapshot_id == snapshot.id).order_by(snapshot.as_of, snapshot.id))
+    records = []
+    for row in rows:
+        inputs = {k: v for k, v in zip(versions, row.versions, strict=True) if v is not None}
+        # Historical counterfactual groups distinguish an explicit null from an absent rule.
+        inputs.update({k: None for k, t in zip(rules, row.rule_types, strict=True) if t == "null"})
+        inputs["action_counterfactual"] = dict(zip(scenario, row.scenario, strict=True))
+        components = {"scoring_rule_version": row.signal_version}
+        if row.score_type is not None:
+            components["decision_score"] = None
+        inputs["signal"] = {"components": components}
+        decision = ActionDecisionSnapshot(
+            id=row.id, security_id=row.security_id, as_of=row.as_of, market=row.market,
+            horizon=row.horizon, policy_version=row.policy_version, action_code=row.action_code,
+            direction=row.direction, confidence=row.confidence, inputs=inputs,
+        )
+        result = None
+        if row.outcome_id is not None:
+            result = ActionEvaluationResult(payload=dict(zip(result_fields, row.results,
+                                                             strict=True)))
+        records.append((decision, result))
+    return records
+
+
 def calibration_report(
     session: Session, min_samples: int = 30, *,
     min_trade_dates: int = DEFAULT_MIN_TRADE_DATES,
@@ -544,13 +595,7 @@ def calibration_report(
         tuple[str, int, str, bool, str, str, str, str, str, str, str],
         list[tuple[ActionDecisionSnapshot, ActionEvaluationResult]],
     ] = defaultdict(list)
-    counterfactual_records = list(session.execute(
-        select(ActionDecisionSnapshot, ActionEvaluationResult)
-        .outerjoin(
-            ActionEvaluationResult, ActionEvaluationResult.snapshot_id == ActionDecisionSnapshot.id
-        )
-        .order_by(ActionDecisionSnapshot.as_of, ActionDecisionSnapshot.id)
-    ).tuples())
+    counterfactual_records = _calibration_records(session)
     selection = first_window_samples(counterfactual_records)
     for snapshot, outcome in counterfactual_records:
         if outcome is None:
@@ -675,7 +720,13 @@ def calibration_report(
     total = session.scalar(select(func.count()).select_from(ActionDecisionSnapshot)) or 0
     completed = session.scalar(select(func.count()).select_from(ActionEvaluationResult)) or 0
     pending_query = (
-        select(ActionDecisionSnapshot, ActionValidationState)
+        select(ActionDecisionSnapshot.id, ActionDecisionSnapshot.security_id,
+               ActionDecisionSnapshot.market, ActionDecisionSnapshot.horizon,
+               ActionDecisionSnapshot.action_code, ActionDecisionSnapshot.as_of,
+               ActionDecisionSnapshot.inputs["evidence_rule_version"].as_string().label("evidence"),
+               ActionDecisionSnapshot.inputs["freshness_rule_version"].as_string().label("freshness"),
+               ActionValidationState)
+        .select_from(ActionDecisionSnapshot)
         .outerjoin(ActionEvaluationResult,
                    ActionEvaluationResult.snapshot_id == ActionDecisionSnapshot.id)
         .outerjoin(ActionValidationState,
@@ -687,19 +738,16 @@ def calibration_report(
         status_column, func.count(ActionDecisionSnapshot.id),
     ).group_by(status_column)).all()
     samples = []
-    for snapshot, state in session.execute(pending_query.order_by(
+    for row in session.execute(pending_query.order_by(
         ActionDecisionSnapshot.id,
     ).limit(50)):
+        state = row.ActionValidationState
         samples.append(_json_value({
-            "snapshot_id": snapshot.id, "security_id": snapshot.security_id,
-            "market": snapshot.market, "horizon": snapshot.horizon,
-            "action_code": snapshot.action_code, "recorded_at": snapshot.as_of,
-            "evidence_rule_version": str(
-                snapshot.inputs.get("evidence_rule_version") or "legacy-v1"
-            ),
-            "freshness_rule_version": str(
-                snapshot.inputs.get("freshness_rule_version") or LEGACY_FRESHNESS_RULE_VERSION
-            ),
+            "snapshot_id": row.id, "security_id": row.security_id,
+            "market": row.market, "horizon": row.horizon,
+            "action_code": row.action_code, "recorded_at": row.as_of,
+            "evidence_rule_version": row.evidence or "legacy-v1",
+            "freshness_rule_version": row.freshness or LEGACY_FRESHNESS_RULE_VERSION,
             "status": state.status if state else "unassessed",
             "reason": state.reason if state else VALIDATION_LABELS["unassessed"],
             **{field: getattr(state, field) if state else None for field in (

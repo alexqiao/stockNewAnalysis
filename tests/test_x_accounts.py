@@ -154,6 +154,7 @@ def account_page(client: TestClient) -> Iterator[tuple[Any, dict[str, str], list
             browser.close()
 
 
+@pytest.mark.browser
 def test_delete_button_handles_cancel_errors_and_success(
     account_page: tuple[Any, dict[str, str], list[str]], client: TestClient,
 ) -> None:
@@ -200,6 +201,7 @@ def test_delete_button_handles_cancel_errors_and_success(
     expect(row).to_have_count(0)
 
 
+@pytest.mark.browser
 def test_save_and_add_buttons_still_work(
     account_page: tuple[Any, dict[str, str], list[str]], client: TestClient,
 ) -> None:
@@ -219,6 +221,7 @@ def test_save_and_add_buttons_still_work(
     expect(page.locator('tr[data-handle="new_author"]')).to_have_count(1)
 
 
+@pytest.mark.browser
 def test_x_run_button_recovers_from_failure_and_refreshes_after_collection(
     account_page: tuple[Any, dict[str, str], list[str]],
 ) -> None:

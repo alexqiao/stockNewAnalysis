@@ -23,9 +23,12 @@
     <h2><a href="/securities/{{ item.security.id }}">{{ item.security.name }}</a></h2>
     {{ company_summary(item.company_research, item.security_id) }}
     {% for alert in item.risk_plan.position_review.alerts[:2] %}<p class="notice"><b>持仓风险：</b>{{ alert.detail }}</p>{% endfor %}
-    <details class="research-details"><summary>短期事件与执行条件 · {{ horizon }} 日</summary>
-    {{ decision(item.judgment, item.security_id, item.signal, item.pe_analysis, compact=true) }}
-    </details>
+    {% set cover = item.analysis_coverage %}
+    <p><b>{{ horizon }} 日事件方向</b> · {{ cover.label }}</p>
+    <p class="muted">{% if not cover.recent_effective_impacts %}近 7 天报道暂无有效分析（缺覆盖） · {% endif %}最近一次有效分析 {{ (cover.last_effective_at|string)[:10] if cover.last_effective_at else '暂无记录' }}</p>
+    {% if item.judgment.strategy.execution.blockers %}<p><b>首要阻塞项</b> · {{ item.judgment.strategy.execution.blockers[0] }}</p>{% endif %}
+    <p><b>下一观察点</b> · {{ item.company_research.fundamentals.review_questions|first }}</p>
+    {{ decision(item.judgment, item.security_id, item.signal, item.pe_analysis, compact=true, coverage=cover) }}
     <details class="research-details"><summary>其他周期与博主线索</summary>
     <div class="horizon-comparison">{% for h in [1, 5, 20] %}{% set strategy = item.judgments[h|string].strategy %}<a href="/securities/{{ item.security_id }}?horizon={{ h }}">{{ h }} 日 · {{ strategy.candidate.label }}<br>{{ strategy.execution.horizon_focus }}</a>{% endfor %}</div>
     {% if item.invalidated_horizons %}<p class="notice">原信号包含已撤销证据，已暂停使用，待关联事件重评完成后恢复。</p>{% endif %}
@@ -42,7 +45,19 @@
   {% endfor %}
 </div>
 
+<section class="analysis-panel" id="holding-risks"><h2>持仓风险</h2>
+{% set alerts = namespace(count=0) %}
+{% for item in watchlist if item.holding_status in ['long', 'short'] %}
+  {% for alert in item.risk_plan.position_review.alerts %}{% set alerts.count = alerts.count + 1 %}
+  <p><a href="/securities/{{ item.security_id }}#decision">{{ item.security.name }}</a> · {{ alert.detail }}</p>{% endfor %}
+  {% if item.analysis_coverage.status == 'covered' and ((item.signal.direction == 'bearish' and item.holding_status == 'long') or (item.signal.direction == 'bullish' and item.holding_status == 'short')) %}
+  {% set alerts.count = alerts.count + 1 %}<p><a href="/securities/{{ item.security_id }}#decision">{{ item.security.name }}</a> · {{ horizon }} 日事件方向{{ item.analysis_coverage.label }}，与已登记持仓相反</p>{% endif %}
+{% endfor %}
+{% if not alerts.count %}<p class="muted">当前已登记持仓暂无已识别的风险提示。</p>{% endif %}
+</section>
+
 <section class="section-heading"><div><p class="eyebrow">OPPORTUNITY DISCOVERY</p><h2>跨市场机会榜</h2></div></section>
+{% if coverage.analysis.warning %}<p class="notice">{{ coverage.analysis.warning }} 最近一次有效分析 {{ (coverage.analysis.last_effective_at|string)[:10] if coverage.analysis.last_effective_at else '暂无记录' }}。<a href="/status#analysis-funnel">查看分析漏斗</a></p>{% endif %}
 <p class="muted">优先按证据事件的产业主题聚合，无主题时回退到行业；默认美股最多 4 个、A 股最多 4 个、港股最多 2 个。研究分描述逻辑强度，决策分进一步扣除低置信、陈旧和冲突信号。</p>
 <form class="filters" method="get">
   <label>市场

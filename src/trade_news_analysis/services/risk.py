@@ -16,6 +16,7 @@ from ..risk_models import PortfolioRiskProfile, SecurityRiskProfile
 from .holdings import HOLDING_FACT_FIELDS, effective_facts, latest_snapshot, read_holdings
 from .market_research import get_market_research, number, parse_time, quote_session_age, utc
 from .risk_defaults import RISK_DEFAULTS, benchmark_inputs, sector_key
+from .settings_revisions import claim_settings
 
 PORTFOLIO_FIELDS = ("total_value", "available_cash", "currency")
 RISK_FIELDS = (
@@ -110,15 +111,14 @@ def _profile_dict(profile: Any, fields: tuple[str, ...]) -> dict[str, Any]:
     return {field: getattr(profile, field) if profile is not None else None for field in fields}
 
 
-def save_portfolio_risk(session: Session, payload: dict[str, Any]) -> dict[str, Any]:
+def save_portfolio_risk(
+    session: Session, payload: dict[str, Any], *, expected_revision: int | None = None,
+) -> dict[str, Any]:
     if latest_snapshot(session) is not None:
         raise ValueError("组合资产由 IBKR 同步，请在自选页面刷新真实持仓")
     if set(payload) - set(PORTFOLIO_FIELDS):
         raise ValueError("未知组合风险字段")
-    profile = session.get(PortfolioRiskProfile, 1)
-    if profile is None:
-        profile = PortfolioRiskProfile(id=1)
-        session.add(profile)
+    profile = claim_settings(session, PortfolioRiskProfile, {"id": 1}, expected_revision)
     values = {**_profile_dict(profile, PORTFOLIO_FIELDS), **payload}
     for field in ("total_value", "available_cash"):
         if values[field] is not None:
@@ -137,12 +137,14 @@ def save_portfolio_risk(session: Session, payload: dict[str, Any]) -> dict[str, 
     for field, value in values.items():
         setattr(profile, field, value)
     profile.updated_at = datetime.now(UTC)
+    profile.revision += 1
     session.flush()
-    return _profile_dict(profile, PORTFOLIO_FIELDS)
+    return {"revision": profile.revision, **_profile_dict(profile, PORTFOLIO_FIELDS)}
 
 
 def save_security_risk(
-    session: Session, security_id: int, payload: dict[str, Any]
+    session: Session, security_id: int, payload: dict[str, Any], *,
+    expected_revision: int | None = None,
 ) -> dict[str, Any]:
     security = session.get(Security, security_id)
     if security is None:
@@ -152,12 +154,8 @@ def save_security_risk(
     broker_active = latest_snapshot(session) is not None
     if broker_active and set(payload) & HOLDING_FACT_FIELDS:
         raise ValueError("实际持仓由 IBKR 同步，数量、成本和比例不能手动覆盖")
-    profile = session.scalar(
-        select(SecurityRiskProfile).where(SecurityRiskProfile.security_id == security_id)
-    )
-    if profile is None:
-        profile = SecurityRiskProfile(security_id=security_id)
-        session.add(profile)
+    profile = claim_settings(
+        session, SecurityRiskProfile, {"security_id": security_id}, expected_revision)
     values = {**_profile_dict(profile, RISK_FIELDS), **payload}
     for field, value in values.items():
         if (
@@ -200,8 +198,9 @@ def save_security_risk(
     for field, value in values.items():
         setattr(profile, field, value)
     profile.updated_at = datetime.now(UTC)
+    profile.revision += 1
     session.flush()
-    return get_risk_inputs(session, security_id)
+    return {"revision": profile.revision, **get_risk_inputs(session, security_id)}
 
 
 def get_risk_inputs(
@@ -211,12 +210,13 @@ def get_risk_inputs(
     profile = preloaded.profiles.get(security_id) if preloaded is not None else session.scalar(
         select(SecurityRiskProfile).where(SecurityRiskProfile.security_id == security_id)
     )
+    portfolio = (preloaded.portfolio if preloaded is not None
+                 else session.get(PortfolioRiskProfile, 1))
     result: dict[str, Any] = {
         "security_id": security_id,
-        "portfolio": _profile_dict(
-            preloaded.portfolio if preloaded is not None else session.get(PortfolioRiskProfile, 1),
-            PORTFOLIO_FIELDS,
-        ),
+        "portfolio_revision": portfolio.revision if portfolio else 0,
+        "security_revision": profile.revision if profile else 0,
+        "portfolio": _profile_dict(portfolio, PORTFOLIO_FIELDS),
         "security": _profile_dict(profile, RISK_FIELDS),
         "units": {"weights": "fraction_0_to_1", "costs": "basis_points_per_side"},
     }

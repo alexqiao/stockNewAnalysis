@@ -186,6 +186,21 @@ def _nested_url(value: Any) -> str:
     return ""
 
 
+def yahoo_related_hints(item: dict[str, Any]) -> list[dict[str, str]]:
+    content = item["content"] if isinstance(item.get("content"), dict) else item
+    finance = content.get("finance")
+    tickers = finance.get("stockTickers") if isinstance(finance, dict) else None
+    symbols: list[str] = []
+    for entries in (tickers, item.get("relatedTickers")):
+        for entry in entries if isinstance(entries, list) else []:
+            ticker = entry.get("symbol") if isinstance(entry, dict) else entry
+            if isinstance(ticker, str):
+                symbol = ticker.strip().upper()
+                if symbol and symbol not in symbols:
+                    symbols.append(symbol)
+    return [{"symbol": symbol, "basis": "yahoo_related"} for symbol in symbols]
+
+
 def normalize_yfinance_item(item: dict[str, Any], symbol: str) -> NormalizedArticle | None:
     raw_content = item.get("content")
     content: dict[str, Any] = raw_content if isinstance(raw_content, dict) else item

@@ -39,6 +39,7 @@ def material_research_hash(context: dict[str, Any]) -> str:
     ignored = {
         "as_of", "observed_at", "fetched_at", "created_at", "updated_at", "reviewed_at",
         "fact_id", "calendar_revision_id", "expectation_id", "periods_count",
+        "exposure_bases",  # A projection of the financial metrics already included in the hash.
     }
 
     def clean(value: Any) -> Any:
@@ -69,6 +70,13 @@ def build_analysis_context(session: Session, security_id: int) -> dict[str, Any]
         if category < 6 and category not in covered:
             selected.append(metric)
             covered.add(category)
+    exposure_bases = [
+        {"concept": metric["concept"], "source": metric["source"], "unit": metric["unit"],
+         **{key: metric["latest"].get(key) for key in
+            ("fact_id", "value", "period_start", "period_end", "source_url")}}
+        for metric in selected if _metric_priority(metric) < 4 and metric.get("source")
+        and metric.get("unit") and metric["latest"].get("value") is not None
+    ]
     selected.extend(metric for metric in metrics if metric not in selected)
     surprises = sorted(financial["surprises"], key=lambda item: (
         -_timestamp(item.get("actual_published_at")), str(item.get("event_key")),
@@ -76,9 +84,10 @@ def build_analysis_context(session: Session, security_id: int) -> dict[str, Any]
     ))
     context = {
         "as_of": financial["as_of"],
-        "selection_version": "material-context-v3",
+        "selection_version": "material-context-v4",
         "financial": {
             "metrics": selected[:20],
+            "exposure_bases": exposure_bases,
             "surprises": surprises[:8],
             "gaps": financial["gaps"],
         },

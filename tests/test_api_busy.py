@@ -203,6 +203,7 @@ def test_withdrawing_x_evidence_rebuilds_without_automatic_model_call(
         assert event.status == ("stale" if remaining_fact else "excluded")
 
 
+@pytest.mark.browser
 def test_busy_decision_notice_survives_page_reload_and_reanalysis_can_retry(
     busy_client: tuple[TestClient, PipelineCoordinator], recent_pending_post: tuple[int, int],
     monkeypatch: pytest.MonkeyPatch,

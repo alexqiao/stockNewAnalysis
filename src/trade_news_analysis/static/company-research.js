@@ -6,7 +6,8 @@
   function node(tag, text) { const element = document.createElement(tag); if (text != null) element.textContent = text; return element; }
   function comparison(value) {
     if (!value || value.status !== 'available') return value?.note || '缺少可比期间';
-    return value.change_pct == null ? `变化 ${number(value.change)}（基期非正，不算增长率）` : `${value.change_pct >= 0 ? '+' : ''}${number(value.change_pct)}%`;
+    const change = value.change_pct == null ? `变化 ${number(value.change)}（基期非正，不算增长率）` : `${value.change_pct >= 0 ? '+' : ''}${number(value.change_pct)}%`;
+    return `${change} · 基数 ${number(value.baseline.value)} ${value.baseline.unit}${value.warning ? ' · ' + value.warning : ''}`;
   }
   function list(target, values) { target.replaceChildren(...values.map(value => node('li', value))); }
   function profileText(profile) {
@@ -29,11 +30,12 @@
     list(panel.querySelector('[data-company-questions]'), data.fundamentals.review_questions);
     const rows = [];
     for (const metric of data.fundamentals.metrics) {
-      for (const [kind, label] of [['quarter', '季度'], ['annual', '年度']]) {
-        const period = metric[kind], point = period.latest;
+      for (const [kind, label] of [['quarter', '季度'], ['half_year', '半年度'], ['nine_month', '九个月累计'], ['annual', '年度'], ['instant', '期末']]) {
+        const period = metric[kind], point = period?.latest;
         if (!point) continue;
         const row = node('tr');
-        [metric.label + ' · ' + label, `${point.period_start || '时点'} 至 ${point.period_end}`, `${number(point.value)} ${point.unit}`, comparison(period.yoy), comparison(period.previous)].forEach(value => row.append(node('td', value)));
+        const scope = ['单季', '累计'].includes(point.fiscal_period) ? `（${point.fiscal_period}）` : '';
+        [metric.label + ' · ' + label + scope, `${point.period_start || '时点'} 至 ${point.period_end}`, `${number(point.value)} ${point.unit}`, comparison(period.yoy), comparison(period.previous)].forEach(value => row.append(node('td', value)));
         const source = node('td');
         try {
           const url = new URL(point.source_url);

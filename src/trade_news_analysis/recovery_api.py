@@ -1,9 +1,9 @@
 """Preview and submit explicitly bounded historical analysis recovery."""
 
-from typing import Any
+from typing import Any, Self
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 
 from .api import _session
@@ -11,6 +11,7 @@ from .recovery_models import AnalysisRecoveryBatch
 from .services.analysis_recovery import (
     RecoveryConflictError,
     RecoveryMode,
+    analyzer_available,
     preview_analysis_recovery,
     recovery_batch_payload,
 )
@@ -27,10 +28,16 @@ class RecoverySelection(BaseModel):
 
 class RecoveryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    selections: list[RecoverySelection] = Field(min_length=1, max_length=100)
+    selections: list[RecoverySelection] | None = Field(default=None, min_length=1, max_length=100)
     idempotency_key: str = Field(min_length=1, max_length=64)
     max_events: int = Field(default=20, ge=1, le=100)
     mode: RecoveryMode = "failed"
+
+    @model_validator(mode="after")
+    def require_selection_for_reviewed_modes(self) -> Self:
+        if self.selections is None and self.mode != "recent_pending":
+            raise ValueError("请选择预览中的事件")
+        return self
 
 
 def _error(exc: ValueError | LookupError) -> HTTPException:
@@ -46,14 +53,15 @@ def recovery_preview(
 ) -> dict[str, Any]:
     with _session(request) as session:
         result = preview_analysis_recovery(session, limit=limit, mode=mode)
-    return {**result, "model_configured": request.app.state.settings.llm_configured}
+    configured = analyzer_available(request.app.state.coordinator.analyzer)
+    return {**result, "model_configured": configured}
 
 
 @router.post("/batches", status_code=202)
 def create_recovery(request: Request, payload: RecoveryRequest) -> dict[str, Any]:
     try:
         return request.app.state.coordinator.submit_analysis_recovery(
-            [item.model_dump() for item in payload.selections],
+            [item.model_dump() for item in payload.selections] if payload.selections else None,
             idempotency_key=payload.idempotency_key, max_events=payload.max_events,
             mode=payload.mode,
         )

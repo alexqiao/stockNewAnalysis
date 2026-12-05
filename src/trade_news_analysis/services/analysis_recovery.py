@@ -10,22 +10,27 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only, selectinload
 
 from ..db import SessionFactory
 from ..models import Article, Event, EventArticle, EventSecurityImpact, Security, Watchlist, utc_now
 from ..recovery_models import AnalysisRecoveryBatch, AnalysisRecoveryItem
-from .analysis import MAX_ANALYSIS_ATTEMPTS, EventAnalyzer, _transient_failure
-from .analysis_window import RECENT_NEWS_DAYS, batch_news_window, event_news_window
+from .analysis import MAX_ANALYSIS_ATTEMPTS, EventAnalyzer, _transient_failure, pending_queue_order
+from .analysis_window import (
+    RECENT_NEWS_DAYS,
+    batch_news_window,
+    event_news_window,
+    recent_news_predicate,
+)
 from .llm_budget import LLMBudgetError
 from .market_research import quote_session_age
 
 DEFAULT_RECOVERY_LIMIT = 20
 MAX_RECOVERY_LIMIT = 100
 ITEM_STATES = ("queued", "running", "completed", "failed", "skipped")
-RecoveryMode = Literal["failed", "recent_stale"]
+RecoveryMode = Literal["failed", "recent_stale", "recent_pending"]
 
 
 class RecoveryConflictError(ValueError):
@@ -51,8 +56,8 @@ def _limit(value: int) -> int:
 
 
 def _mode(value: str) -> RecoveryMode:
-    if value not in {"failed", "recent_stale"}:
-        raise ValueError("恢复模式必须是 failed 或 recent_stale")
+    if value not in {"failed", "recent_stale", "recent_pending"}:
+        raise ValueError("恢复模式必须是 failed、recent_stale 或 recent_pending")
     return cast(RecoveryMode, value)
 
 
@@ -89,6 +94,8 @@ def _candidate(
         return None, "not_failed"
     if mode == "recent_stale" and require_failure and not event.analysis_stale:
         return None, "not_stale"
+    if mode == "recent_pending" and require_failure and event.status != "pending":
+        return None, "not_pending"
     news = event_news_window(event, now)
     if not news["eligible"]:
         return None, news["reason"]
@@ -138,20 +145,26 @@ def preview_analysis_recovery(
                 Event.impacts.any(EventSecurityImpact.status == "error"),
             ),
         )
-        linked = Event.impacts.any(EventSecurityImpact.security_id.in_(active))
-        rows = list(session.execute(select(Event.id, linked).where(
-            Event.analysis_stale.is_(True) if mode == "recent_stale" else failed,
-            Event.status != "excluded",
-        )))
+        link_count = select(func.count(func.distinct(EventSecurityImpact.security_id))).where(
+            EventSecurityImpact.event_id == Event.id,
+            EventSecurityImpact.security_id.in_(active),
+        ).correlate(Event).scalar_subquery()
+        condition = {"failed": failed, "recent_stale": Event.analysis_stale.is_(True),
+                     "recent_pending": Event.status == "pending"}[mode]
+        rows = session.execute(select(Event.id, link_count).where(
+            condition, Event.status != "excluded",
+        )).all()
         news = batch_news_window(session, (identifier for identifier, _ in rows), timestamp)
-        eligible_ids = []
-        for identifier, has_link in rows:
+        eligible = []
+        for identifier, links in rows:
             if not news[identifier]["eligible"]:
                 exclusions[news[identifier]["reason"]] += 1
-            elif mode == "failed" and not has_link:
+            elif mode == "failed" and not links:
                 exclusions["no_active_watchlist_link"] += 1
             else:
-                eligible_ids.append(identifier)
+                eligible.append((links, news[identifier]["published_at"] or "", identifier))
+        eligible.sort(reverse=True)
+        eligible_ids = [identifier for _, _, identifier in eligible[:limit]]
         events = session.scalars(select(Event).where(Event.id.in_(eligible_ids)).options(
             load_only(Event.id, Event.title, Event.status, Event.error, Event.model,
                       Event.analysis_stale, Event.analysis_attempts, Event.evidence_version,
@@ -171,7 +184,7 @@ def preview_analysis_recovery(
                 exclusions[reason] += 1
     candidates.sort(key=lambda item: (len(item["related_securities"]), item["occurred_at"],
                                       item["event_id"]), reverse=True)
-    return {"candidates": candidates[:limit], "total_eligible": len(candidates), "limit": limit,
+    return {"candidates": candidates, "total_eligible": len(eligible), "limit": limit,
             **_scope(mode, timestamp), "attempt_limit": MAX_ANALYSIS_ATTEMPTS,
             "exclusions": dict(exclusions)}
 
@@ -207,7 +220,7 @@ def _update_counts(session: Session, batch: AnalysisRecoveryBatch) -> None:
 
 
 def create_analysis_recovery(
-    session: Session, selections: list[dict[str, int]], *, idempotency_key: str,
+    session: Session, selections: list[dict[str, int]] | None, *, idempotency_key: str,
     max_events: int = DEFAULT_RECOVERY_LIMIT,
     mode: RecoveryMode = "failed",
 ) -> AnalysisRecoveryBatch:
@@ -215,13 +228,17 @@ def create_analysis_recovery(
     mode = _mode(mode)
     if not idempotency_key.strip() or len(idempotency_key) > 64:
         raise ValueError("idempotency_key 必须是 1–64 个字符")
-    if not selections or len(selections) > max_events:
+    if selections is None and mode != "recent_pending":
+        raise ValueError("请选择预览中的事件")
+    if selections is not None and not 1 <= len(selections) <= max_events:
         raise ValueError(f"请选择 1–{max_events} 个预览中的事件")
     normalized = sorted((int(item["event_id"]), int(item["expected_evidence_version"]))
-                        for item in selections)
+                        for item in selections or [])
     if len({item[0] for item in normalized}) != len(normalized):
         raise ValueError("恢复事件不能重复")
-    request_hash = hashlib.sha256(json.dumps([normalized, max_events, mode]).encode()).hexdigest()
+    # A retry of one-click recovery must find the original batch even if the queue has moved.
+    identity = [normalized if selections is not None else None, max_events, mode]
+    request_hash = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     existing = session.scalar(select(AnalysisRecoveryBatch).where(
         AnalysisRecoveryBatch.idempotency_key == idempotency_key,
     ))
@@ -238,6 +255,12 @@ def create_analysis_recovery(
     )):
         raise RecoveryBusyError("已有持久化恢复批次等待或正在执行，请先查看该批次")
     timestamp = _utc(utc_now())
+    if selections is None:
+        normalized = list(session.execute(select(Event.id, Event.evidence_version).where(
+            Event.status == "pending", recent_news_predicate(timestamp),
+        ).order_by(*pending_queue_order(session, timestamp)).limit(max_events)).tuples())
+        if not normalized:
+            raise RecoveryConflictError("当前窗口没有待分析事件")
     active = _active_securities(session)
     selected: list[tuple[Event, dict[str, Any]]] = []
     for event_id, version in normalized:

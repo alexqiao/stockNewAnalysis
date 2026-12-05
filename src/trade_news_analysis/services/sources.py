@@ -29,6 +29,7 @@ from .normalization import (
     normalize_yfinance_item,
     parse_datetime,
     provider_record_id,
+    yahoo_related_hints,
 )
 from .providers import TushareClient, YahooMarketDataProvider
 
@@ -88,8 +89,16 @@ class YFinanceTickerSource:
                 continue
             normalized = normalize_yfinance_item(item, self.security.symbol)
             if normalized:
+                normalized.raw_data["issuer_hints"] = [
+                    _issuer_hint(self.security, "yahoo_feed"), *yahoo_related_hints(item),
+                ]
                 articles.append(normalized)
         return SourceResult(source=self.name, articles=articles)
+
+
+def _issuer_hint(security: Security, basis: str) -> dict[str, str]:
+    return {"market": security.market, "symbol": security.symbol,
+            "name": security.name, "basis": basis}
 
 
 class RssNewsSource:
@@ -334,7 +343,9 @@ class FinnhubCompanyNewsSource:
                     url=normalize_url(str(row.get("url") or "")),
                     published_at=published,
                     hinted_symbols={self.security.symbol},
-                    raw_data=json_safe(row),
+                    raw_data={**json_safe(row), "issuer_hints": [
+                        _issuer_hint(self.security, "finnhub_feed"),
+                    ]},
                     provider_record_id=provider_record_id("finnhub", row.get("id")),
                 )
             )
@@ -470,7 +481,9 @@ class SecEdgarFilingsSource:
                     url=normalize_url(url),
                     published_at=published,
                     hinted_symbols={self.security.symbol},
-                    raw_data={**json_safe(row), "document_loaded": document_loaded},
+                    raw_data={**json_safe(row), "document_loaded": document_loaded,
+                              "issuer_hints": [{**_issuer_hint(self.security, "sec_filer"),
+                                                "cik": str(cik)}]},
                 )
             )
         return SourceResult(source=self.name, articles=articles)

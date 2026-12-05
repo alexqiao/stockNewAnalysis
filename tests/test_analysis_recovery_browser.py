@@ -22,7 +22,7 @@ def _batch(status: str = "completed") -> dict[str, Any]:
                        "last_error": None, "skip_reason": None}]}
 
 
-@pytest.mark.parametrize("mode", ["recent_stale", "failed"])
+@pytest.mark.parametrize("mode", ["recent_stale", "failed", "recent_pending"])
 def test_recovery_preview_and_uncertain_submission_reuse_request_after_reload(
     research_browser: tuple[Any, dict[str, Any]],
     mode: str,
@@ -104,6 +104,32 @@ def test_recovery_mode_change_discards_preview_selection(
     expect(page.locator("#recovery-candidates input")).to_have_count(0)
     expect(page.locator("#recovery-submit")).to_be_disabled()
     expect(page.locator("#recovery-message")).to_contain_text("请重新预览")
+
+
+def test_one_click_submits_recent_pending_without_a_preview(
+    research_browser: tuple[Any, dict[str, Any]],
+) -> None:
+    from playwright.sync_api import expect
+
+    page, _ = research_browser
+    requests = []
+
+    def recovery_route(route: Any) -> None:
+        assert "/preview" not in route.request.url
+        if route.request.method == "POST":
+            requests.append(route.request.post_data_json)
+            route.fulfill(status=202, json=_batch())
+        else:
+            route.fulfill(json={"items": []})
+
+    page.route("**/api/v1/analysis-recovery/**", recovery_route)
+    page.goto("http://research.test/status")
+    page.locator("#recovery-limit").fill("3")
+    page.get_by_role("button", name="一键恢复近期待分析事件").click()
+    expect(page.locator("#recovery-message")).to_contain_text("批次 #77")
+    assert len(requests) == 1 and requests[0]["idempotency_key"]
+    assert requests[0]["mode"] == "recent_pending" and requests[0]["max_events"] == 3
+    assert "selections" not in requests[0]
 
 
 def test_recovery_resumes_interrupted_batch_and_keeps_details_open(

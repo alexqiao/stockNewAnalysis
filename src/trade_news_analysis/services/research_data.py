@@ -421,7 +421,12 @@ def _json_value(value: Any) -> Any:
 
 
 def _record_dict(row: Any) -> dict[str, Any]:
-    return {column.name: _json_value(getattr(row, column.name)) for column in row.__table__.columns}
+    result = {col.name: _json_value(getattr(row, col.name)) for col in row.__table__.columns}
+    if isinstance(row, ResearchExpectation):
+        from .financial_research import missing_expectation_basis
+
+        result["missing_fields"] = missing_expectation_basis(row.metric, row.unit)
+    return result
 
 
 RESEARCH_RECORD_MODELS: dict[str, Any] = {

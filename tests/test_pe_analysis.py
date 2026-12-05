@@ -380,3 +380,30 @@ def test_legacy_assumptions_and_unconfirmed_manual_amounts_remain_readable() -> 
     profile.price_override = 18
     profile.override_basis = {**USD_COMMON, "quote_currency": "HKD"}
     assert analysis_response(security, profile, now=now)["status"] == "currency_mismatch"
+
+
+def test_partial_refresh_retains_original_price_and_statement_dates() -> None:
+    security = Security(market="US", symbol="TEST", currency="USD")
+    now = datetime(2026, 9, 1, tzinfo=UTC)
+    profile = _comparison_profile()
+    initial = FundamentalSnapshot(2025, 18, 1800, 100, 1000, 100, **USD_COMMON,
+                                  financial_period_end="2025-12-31", share_count_as_of="2026-08-01")
+    apply_snapshot(profile, initial, now)
+    partial = FundamentalSnapshot(None, None, 1810, None, None, 110)
+    apply_snapshot(profile, partial, now + timedelta(days=2))
+    result = analysis_response(security, profile, now=now + timedelta(days=2))
+    assert result["source_data"] == {"fiscal_year": 2025, "price": 18, "market_cap": 1810,
+                                     "shares_outstanding": 100, "revenue": 1000, "net_income": 110}
+    assert result["source_basis"]["share_count_as_of"] == "2026-08-01"
+    assert result["source_basis"]["financial_period_end"] == "2025-12-31"
+    assert result["comparison_price"]["as_of"] == now
+    assert result["source"]["attempted_at"] == now + timedelta(days=2)
+    assert result["source"]["status"] == "partial"
+    assert result["status"] == "ready"
+
+    partial = FundamentalSnapshot(2026, 20, None, None, 1300, None,
+                                  financial_period_end="2026-06-30")
+    apply_snapshot(profile, partial, now + timedelta(days=3))
+    assert profile.source_fiscal_year == 2025 and profile.source_revenue == 1000
+    assert profile.source_basis["financial_period_end"] == "2025-12-31"
+    assert profile.source_price == 20 and "完整营收和净利润" in profile.source_error

@@ -212,3 +212,47 @@ def test_analysis_commits_impacts_and_signals_when_research_refresh_is_disabled(
             assert any(event_id in snapshot.evidence_event_ids for snapshot in snapshots)
     finally:
         coordinator.shutdown()
+
+
+@pytest.mark.parametrize(("reason", "counts"), [
+    ("auto_analyze_disabled", (1, 0, 0, 0, 0, 0)),
+    ("llm_not_configured", (1, 1, 0, 0, 0, 1)),
+    ("budget_exhausted", (1, 1, 0, 0, 0, 0)),
+    ("completed", (1, 1, 2, 1, 1, 0)),
+    ("no_eligible_events", (0, 0, 0, 0, 0, 0)),
+])
+def test_pipeline_funnel_identifies_first_blocker(
+    settings: Settings, session_factory: SessionFactory, reason: str, counts: tuple[int, ...],
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from trade_news_analysis.main import create_app
+    from trade_news_analysis.services.llm_budget import LLMBudgetExceeded
+
+    settings = settings.model_copy(update={"auto_analyze": reason != "auto_analyze_disabled",
+                                           "research_refresh_enabled": False})
+    if reason != "no_eligible_events":
+        _pending_event(session_factory)
+    model = None if reason == "llm_not_configured" else completion
+    if reason == "budget_exhausted":
+        model = Mock(side_effect=LLMBudgetExceeded("预算不足"))
+    coordinator = PipelineCoordinator(session_factory, settings, analyzer=EventAnalyzer(
+        settings, completion=model), source_factory=lambda *_: [])
+    with TestClient(create_app(settings, session_factory, coordinator)) as client, patch.object(
+        coordinator.evaluator, "evaluate", return_value=0,
+    ):
+        run_id = coordinator.submit_pipeline("test")
+        coordinator.wait_for_pipeline()
+        summary = client.get(f"/api/v1/runs/{run_id}").json()["summary"]
+        keys = ("window_eligible", "claimed", "llm_called", "candidates_matched",
+                "impacts_created", "failed")
+        assert tuple(summary[key] for key in keys) == counts
+        assert summary["stop_reason"] == reason
+        assert bool(summary["oldest_pending_at"]) == bool(counts[0])
+        health = client.get("/api/v1/health").json()
+        assert health["analysis"]["funnel"]["stop_reason"] == reason
+        assert health["analysis"]["first_blocker"] == (None if reason == "completed" else reason)
+        assert health["analysis"]["recent_effective_impacts"] == counts[4]
+        page = client.get("/status").text
+        assert "实际模型请求" in page
+        assert ("当前有效个股分析为 0" in page) == (counts[4] == 0)

@@ -31,7 +31,7 @@ from .config import (
 from .models import Base, Security, Watchlist, XAccount
 
 SessionFactory = sessionmaker[Session]
-SCHEMA_REVISION = "ec4710b5a692"
+SCHEMA_REVISION = "a64c3e1f902b"
 
 
 def check_database_compatibility(engine: Engine) -> str:

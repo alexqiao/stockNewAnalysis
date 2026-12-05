@@ -5,16 +5,17 @@ from __future__ import annotations
 import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from dataclasses import asdict, dataclass, field
+from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import Settings
 from ..db import SessionFactory
-from ..models import Event, EventSecurityImpact, IngestionRun, Security, Watchlist, utc_now
-from .analysis import EventAnalyzer, pending_analysis_predicate
+from ..models import Event, IngestionRun, Security, Watchlist, utc_now
+from .analysis import AnalysisFunnel, EventAnalyzer, pending_analysis_predicate
+from .analysis_recovery import RecoveryMode
 from .analysis_window import event_news_window
 from .evaluation import OutcomeEvaluator
 from .ingestion import IngestionService, SourceFactory
@@ -139,9 +140,9 @@ class PipelineCoordinator:
         with self._lock:
             self._analysis_activity.pop(event.id, None)
 
-    def _analyze_pending(self, session: Session) -> int:
+    def _analyze_pending(self, session: Session, funnel: AnalysisFunnel) -> int:
         return self.analyzer.analyze_pending(
-            session, on_event_start=self._analysis_started,
+            session, funnel=funnel, on_event_start=self._analysis_started,
             on_event_finish=self._analysis_finished,
         )
 
@@ -430,11 +431,11 @@ class PipelineCoordinator:
             return run_id
 
     def _execute_pipeline(self, run_id: int) -> None:
+        funnel = AnalysisFunnel()
         try:
             self._phase(run_id, "ingestion")
             self.ingestion.execute_run(run_id, finalize=False)
             analyzed = 0
-            processed_ids: list[int] = []
             self._phase(run_id, "analysis")
             with self.session_factory() as session:
                 from .fact_verification import auto_verify_event_timings
@@ -442,8 +443,15 @@ class PipelineCoordinator:
                 auto_verify_event_timings(session)
                 session.commit()
                 if self.settings.auto_analyze:
-                    analyzed = self._analyze_pending(session)
-                    processed_ids = getattr(self.analyzer, "last_processed_event_ids", [])
+                    analyzed = self._analyze_pending(session, funnel)
+                else:
+                    funnel.measure_queue(session, utc_now())
+                    funnel.stop_reason = funnel.first_blocker = "auto_analyze_disabled"
+                run = session.get(IngestionRun, run_id)
+                if run is not None:
+                    run.analyses_created = funnel.impacts_created
+                    run.summary = {**(run.summary or {}), **asdict(funnel)}
+                session.commit()
                 rebuild_signal_snapshots(session)
                 session.commit()
             self._phase(run_id, "snapshots")
@@ -457,33 +465,24 @@ class PipelineCoordinator:
             self._phase(run_id, "evaluation")
             with self.session_factory() as session:
                 evaluated = self.evaluator.evaluate(session)
-                run = session.get(IngestionRun, run_id)
-                if run is not None:
-                    run.analyses_created = session.scalar(
-                        select(func.count()).select_from(EventSecurityImpact).where(
-                            EventSecurityImpact.event_id.in_(processed_ids),
-                            EventSecurityImpact.created_at >= run.started_at,
-                            EventSecurityImpact.status == "complete",
-                            EventSecurityImpact.is_current.is_(True),
-                        )
-                    ) or 0
-                failures = session.scalar(select(func.count()).select_from(Event).where(
-                    Event.id.in_(processed_ids),
-                    Event.status.in_(["partial", "error", "unavailable"]),
-                ))
                 session.commit()
             self._finish_run(run_id, summary={
-                "analyzed": analyzed, "evaluated": evaluated, "failed": failures or 0,
+                "analyzed": analyzed, "evaluated": evaluated, **asdict(funnel),
                 "snapshots": captured.get("snapshots", 0),
                 "deadline_unavailable": captured.get("deadline_unavailable", 0),
                 "deadline_diagnostics": captured.get("deadline_diagnostics", []),
-            }, errors=[f"{failures} 个事件未完整分析，请查看错误或重试状态"] if failures else [])
+            }, errors=[f"{funnel.failed} 个事件未完整分析，请查看错误或重试状态"]
+               if funnel.failed else [])
         except Exception as exc:
             logger.exception("Pipeline run %s failed", run_id)
             try:
                 with self.session_factory() as session:
                     run = session.get(IngestionRun, run_id)
                     if run is not None:
+                        if funnel.stop_reason == "not_started":
+                            funnel.stop_reason = funnel.first_blocker = "pipeline_failed"
+                        run.summary = {**(run.summary or {}), **asdict(funnel)}
+                        run.analyses_created = funnel.impacts_created
                         message = f"pipeline: {type(exc).__name__}，任务失败，已保留成功记录"
                         run.errors = [*(run.errors or []), message]
                         run.status = "failed"
@@ -558,8 +557,8 @@ class PipelineCoordinator:
             return self._analysis_future
 
     def submit_analysis_recovery(
-        self, selections: list[dict[str, int]], *, idempotency_key: str, max_events: int = 20,
-        mode: Literal["failed", "recent_stale"] = "failed",
+        self, selections: list[dict[str, int]] | None, *, idempotency_key: str,
+        max_events: int = 20, mode: RecoveryMode = "failed",
     ) -> dict[str, Any]:
         from .analysis_recovery import create_analysis_recovery, recovery_batch_payload
 
@@ -691,16 +690,28 @@ class PipelineCoordinator:
             return self._analysis_retry_future
 
     def _execute_analysis_retries(self) -> int:
-        with self.session_factory() as session:
-            count = self._analyze_pending(session)
-            if count:
-                rebuild_signal_snapshots(session)
-                if self.settings.research_refresh_enabled:
-                    from .research_cycle import capture_research_state
+        run_id = self.ingestion.create_run("analysis_retry")
+        funnel = AnalysisFunnel()
+        try:
+            self._phase(run_id, "analysis")
+            with self.session_factory() as session:
+                count = self._analyze_pending(session, funnel)
+                if count:
+                    rebuild_signal_snapshots(session)
+                    if self.settings.research_refresh_enabled:
+                        from .research_cycle import capture_research_state
 
-                    capture_research_state(session, self.settings)
+                        capture_research_state(session, self.settings)
+                run = session.get(IngestionRun, run_id)
+                if run is not None:
+                    run.analyses_created = funnel.impacts_created
                 session.commit()
+            self._finish_run(run_id, summary={"analyzed": count, **asdict(funnel)})
             return count
+        except Exception as exc:
+            self._finish_run(run_id, status="failed", summary=asdict(funnel),
+                             errors=[f"分析重试失败（{type(exc).__name__}）"])
+            raise
 
     def _execute_analysis(self, event_id: int) -> None:
         try:

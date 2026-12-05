@@ -232,6 +232,8 @@ class TushareProvider:
                 symbol = str(row.get("ts_code") or row.get("symbol") or "").upper()
                 if not symbol:
                     continue
+                if market == "HK":
+                    symbol = market_symbol_key(symbol, market)
                 exchange = symbol.rsplit(".", 1)[-1] if "." in symbol else market
                 currency, timezone, calendar = {
                     "A": ("CNY", "Asia/Shanghai", "CN"),
@@ -358,19 +360,36 @@ class AkShareSecurityMasterProvider:
         return result
 
 
+def hk_stock_code(symbol: str) -> int | None:
+    match = re.fullmatch(r"(\d{1,5})(?:\.HK)?", symbol.strip().upper())
+    return int(match.group(1)) if match else None
+
+
+def market_symbol_key(symbol: str, market: str) -> str:
+    normalized = symbol.strip().upper()
+    if market == "HK" and (code := hk_stock_code(normalized)) is not None:
+        return f"{code:05d}.HK"
+    base, _, suffix = normalized.rpartition(".")
+    if market == "A" and suffix == "SS":
+        return base + ".SH"
+    if market == "US" and suffix in {"US", "O", "N"}:
+        normalized = base
+    if market == "US" and re.fullmatch(r"[A-Z0-9]+-[AB]", normalized):
+        normalized = normalized.replace("-", ".")
+    return normalized
+
+
 def yahoo_symbol(
     market: str,
     symbol: str,
     provider_data: Mapping[str, Any] | None = None,
 ) -> str:
     configured = str((provider_data or {}).get("yahoo_symbol") or "").strip()
-    if configured:
+    if configured and (market != "HK" or hk_stock_code(configured) is None):
         return configured
-    normalized = symbol.strip().upper()
-    if market == "HK":
-        match = re.fullmatch(r"(\d{1,5})(?:\.HK)?", normalized)
-        if match:
-            return f"{int(match.group(1)):04d}.HK"
+    normalized = (configured or symbol).strip().upper()
+    if market == "HK" and (code := hk_stock_code(normalized)) is not None:
+        return f"{code:04d}.HK"
     if market == "A" and normalized.endswith(".SH"):
         return f"{normalized.removesuffix('.SH')}.SS"
     return normalized
@@ -804,12 +823,10 @@ def lookup_security_record(market: str, value: str) -> SecurityRecord | None:
     """Verify one explicitly entered ticker through the existing Yahoo adapter."""
     raw_symbol = value.strip().upper()
     if market == "HK":
-        match = re.fullmatch(r"(\d{1,5})(?:\.HK)?", raw_symbol)
-        if match is None:
+        if hk_stock_code(raw_symbol) is None:
             return None
-        number = int(match.group(1))
-        symbol = f"{number:05d}.HK"
-        yahoo_symbol = f"{number:04d}.HK"
+        symbol = market_symbol_key(raw_symbol, market)
+        provider_symbol = yahoo_symbol(market, symbol)
         exchange = "HK"
     elif market == "A":
         match = re.fullmatch(r"(\d{6})(?:\.(SH|SZ|BJ|SS))?", raw_symbol)
@@ -825,15 +842,15 @@ def lookup_security_record(market: str, value: str) -> SecurityRecord | None:
         )
         exchange = "SH" if suffix in {"SH", "SS"} else suffix or inferred_exchange
         symbol = f"{code}.{exchange}"
-        yahoo_symbol = f"{code}.SS" if exchange == "SH" else f"{code}.{exchange}"
+        provider_symbol = yahoo_symbol(market, symbol)
     else:
         if re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", raw_symbol) is None:
             return None
         symbol = raw_symbol
-        yahoo_symbol = raw_symbol
+        provider_symbol = raw_symbol
         exchange = "US"
 
-    stock = Stock(yahoo_symbol)
+    stock = Stock(provider_symbol)
     info = stock.info
     name = str(info.get("longName") or info.get("shortName") or "").strip()
     if not name:
@@ -858,5 +875,5 @@ def lookup_security_record(market: str, value: str) -> SecurityRecord | None:
         currency=str(info.get("currency") or currency),
         timezone=str(info.get("exchangeTimezoneName") or timezone),
         calendar=calendar,
-        provider_data={"source": "yfinance", "yahoo_symbol": yahoo_symbol},
+        provider_data={"source": "yfinance", "yahoo_symbol": provider_symbol},
     )

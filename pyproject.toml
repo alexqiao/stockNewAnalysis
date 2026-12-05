@@ -61,7 +61,10 @@ trade_news_analysis = ["py.typed", "templates/*.html", "static/*.css", "static/*
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-markers = ["network: tests that call external data providers"]
+markers = [
+  "network: tests that call external data providers",
+  "browser: tests that require a local browser",
+]
 
 [tool.ruff]
 line-length = 100

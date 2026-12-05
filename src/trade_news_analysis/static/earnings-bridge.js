@@ -12,6 +12,10 @@
   function render(card, result) {
     const output = card.querySelector('[data-earnings-result]');
     output.replaceChildren();
+    for (const [key, label] of [['contract_amount', '合同总额'], ['attributable_amount', '归属公司的合同额']]) {
+      const range = result.contract_stages?.[key];
+      if (range) paragraph(output, `${label} · ${range.join(' 至 ')} ${result.contract_stages.currency}`);
+    }
     paragraph(output, `${statuses[result.status] || result.status} · ${result.scenario.financial_period || '财务期间未知'} · ${result.currency || '币种未知'}`);
     Object.entries(labels).forEach(([key, label]) => {
       const range = result.outputs[key];

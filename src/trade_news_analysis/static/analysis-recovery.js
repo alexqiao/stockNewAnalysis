@@ -5,6 +5,7 @@
   if (!root) return;
   const endpoint = '/api/v1/analysis-recovery';
   const preview = document.getElementById('recovery-preview');
+  const quick = document.getElementById('recovery-pending');
   const submit = document.getElementById('recovery-submit');
   const limit = document.getElementById('recovery-limit');
   const mode = document.getElementById('recovery-mode');
@@ -14,8 +15,8 @@
   const refresh = document.getElementById('recovery-refresh');
   const storageKey = 'analysis-recovery-pending-request';
   const labels = {queued: '排队中', pending_model: '等待模型配置', running: '运行中', completed: '完成', failed: '失败', skipped: '跳过', interrupted: '任务中断'};
-  const modeLabels = {recent_stale: '近7天过期分析', failed: '近7天失败分析'};
-  const skipLabels = {outside_recent_window: '报道已超过7天，不再重评', missing_news_time: '报道发布时间未知', future_news_time: '报道发布时间在未来', no_eligible_source: '无可用原文来源', not_stale: '当前分析已不再过期', not_failed: '当前分析已不再失败', no_active_watchlist_link: '已无当前自选股关联', evidence_version_changed: '证据版本已变化，请重新预览'};
+  const modeLabels = {recent_pending: '近7天待分析事件', recent_stale: '近7天过期分析', failed: '近7天失败分析'};
+  const skipLabels = {not_pending: '事件已进入其他分析状态', outside_recent_window: '报道已超过7天，不再重评', missing_news_time: '报道发布时间未知', future_news_time: '报道发布时间在未来', no_eligible_source: '无可用原文来源', not_stale: '当前分析已不再过期', not_failed: '当前分析已不再失败', no_active_watchlist_link: '已无当前自选股关联', evidence_version_changed: '证据版本已变化，请重新预览'};
   let pendingRequest = null;
   let previewLimit = 20;
   let previewMode = 'recent_stale';
@@ -36,7 +37,7 @@
   try { pendingRequest = JSON.parse(localStorage.getItem(storageKey) || 'null'); } catch (_) { pendingRequest = null; }
   if (pendingRequest) {
     submit.disabled = false; submit.textContent = '确认上次提交结果';
-    preview.disabled = true; limit.disabled = true; mode.disabled = true;
+    preview.disabled = quick.disabled = true; limit.disabled = true; mode.disabled = true;
     mode.value = pendingRequest.mode || 'failed';
     say('上次提交结果尚未确认。点击确认会使用同一请求编号，不会重复创建批次。');
   }
@@ -51,7 +52,7 @@
   });
   preview.addEventListener('click', async () => {
     if (preview.disabled || !limit.reportValidity()) return;
-    preview.disabled = true; mode.disabled = true; submit.disabled = true; candidates.replaceChildren();
+    preview.disabled = quick.disabled = true; mode.disabled = true; submit.disabled = true; candidates.replaceChildren();
     const requestedMode = mode.value;
     say('正在检查' + modeLabels[requestedMode] + '…');
     try {
@@ -70,16 +71,25 @@
       say(`符合条件 ${result.total_eligible} 条，本次展示 ${result.candidates.length} 条，请选择要恢复的事件。` +
         (result.model_configured ? '' : ' 当前模型未配置，提交后会保留为待处理。'));
     } catch (error) { say('预览失败：' + error.message); }
-    finally { preview.disabled = false; mode.disabled = false; }
+    finally { preview.disabled = quick.disabled = false; mode.disabled = false; }
   });
-  submit.addEventListener('click', async () => {
+  quick.addEventListener('click', () => {
+    if (quick.disabled || !limit.reportValidity()) return;
+    mode.value = 'recent_pending';
+    storePending({mode: 'recent_pending', max_events: Number(limit.value), idempotency_key: requestKey()});
+    submitBatch();
+  });
+  submit.addEventListener('click', () => {
     if (submit.disabled) return;
     if (!pendingRequest) {
       const selections = selected();
       if (!selections.length) return;
       storePending({selections, max_events: previewLimit, mode: previewMode, idempotency_key: requestKey()});
     }
-    submit.disabled = true; preview.disabled = true; limit.disabled = true; mode.disabled = true; candidates.inert = true;
+    submitBatch();
+  });
+  async function submitBatch() {
+    submit.disabled = quick.disabled = true; preview.disabled = true; limit.disabled = true; mode.disabled = true; candidates.inert = true;
     say('正在提交恢复批次…');
     try {
       const result = await post('/batches', pendingRequest);
@@ -94,8 +104,8 @@
       submit.disabled = definitive;
       submit.textContent = definitive ? '恢复所选事件' : '确认上次提交结果';
       say(error.message + (definitive ? '。请重新预览后提交。' : '。提交结果未确认，重试会沿用原请求编号。'));
-    } finally { candidates.inert = Boolean(pendingRequest); }
-  });
+    } finally { candidates.inert = quick.disabled = Boolean(pendingRequest); }
+  }
   function renderBatch(batch) {
     const card = node('article', ''); card.className = 'social-context-post'; card.dataset.batchId = batch.id;
     card.append(node('h4', `批次 #${batch.id} · ${modeLabels[batch.mode] || '历史失败分析'} · ${labels[batch.status] || batch.status}`));

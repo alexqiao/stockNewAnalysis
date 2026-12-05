@@ -27,6 +27,15 @@ class Base(DeclarativeBase):
     pass
 
 
+class VersionedSettings:
+    revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
+class WatchlistRevision(VersionedSettings, Base):
+    __tablename__ = "watchlist_revision"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
 class Article(Base):
     """Raw evidence. Articles are never the primary research conclusion."""
 
@@ -323,7 +332,7 @@ class Watchlist(Base):
     security: Mapped[Security] = relationship(back_populates="watchlist_entry")
 
 
-class PEAnalysisProfile(Base):
+class PEAnalysisProfile(VersionedSettings, Base):
     __tablename__ = "pe_analysis_profiles"
 
     id: Mapped[int] = mapped_column(primary_key=True)

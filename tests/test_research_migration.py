@@ -40,6 +40,8 @@ def test_frozen_research_migration_preserves_original_schema_and_events(
             "action_validation_states", "signal_evaluation_audits", "event_proof_revisions",
         }
         later_columns = {
+            "portfolio_risk_profiles": {"revision"},
+            "security_risk_profiles": {"revision"},
             "research_action_tasks": {
                 "revision", "review_due_manual", "review_anchor_at",
                 "review_deadline_status", "review_deadline_note",

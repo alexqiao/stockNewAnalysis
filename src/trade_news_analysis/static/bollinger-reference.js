@@ -104,7 +104,7 @@
     const stopPriority = action.code === 'stop_triggered';
     const blocked = !stopPriority && Boolean(data.guardrails?.blocked || market.stale || data.status !== 'ready');
     const priceBasis = basisLabels[data.price_basis] || basisLabels[adjustment];
-    text('bollinger-reference-meta', '条件日期：' + (data.as_of || '—') + ' · ' + priceBasis +
+    text('bollinger-reference-meta', '行情截止日：' + (data.as_of || '—') + ' · ' + priceBasis +
       ' · 来源：' + (market.source || '—') + ' · 币种：' + (market.currency || '—') +
       ' · 最新交易日：' + (market.latest_trade_date || '—') +
       ' · 行情状态：' + (market.stale ? '已过期' : '本地已保存') +

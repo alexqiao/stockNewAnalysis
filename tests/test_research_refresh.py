@@ -19,6 +19,8 @@ from trade_news_analysis.research_data_models import (
     ResearchFinancialFact,
     ResearchSourceState,
 )
+from trade_news_analysis.services.company_research import read_company_research
+from trade_news_analysis.services.financial_research import get_financial_research
 from trade_news_analysis.services.research_data import ResearchDataService, upsert_calendar
 from trade_news_analysis.services.research_refresh import (
     ResearchTransport,
@@ -126,6 +128,76 @@ def test_refresh_preserves_zero_caches_sources_and_sanitizes_denial(
     refresh_research_data(session, settings, [security.id], NOW + timedelta(minutes=1), fetch)
     assert len(calls) == count
     assert session.scalar(select(func.count(ResearchFinancialFact.id))) == 1
+
+
+def test_a_statements_flow_to_operating_comparison(
+    session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    security = Security(market="A", exchange="SH", symbol="600000.SH", name="样本")
+    session.add(security)
+    session.flush()
+    settings.tushare_token = SecretStr("fixture")
+
+    def query(
+        _self: Any, api: str, params: dict[str, str], fields: str = "",
+    ) -> list[dict[str, Any]]:
+        if api not in {"income", "balancesheet", "cashflow"}:
+            return []
+        assert "f_ann_date" in fields and params["ts_code"] == security.symbol
+        return [
+            {"ts_code": security.symbol, "report_type": report, "end_date": f"{year}0630",
+             "ann_date": f"{year}0810", "revenue": v, "n_income_attr_p": v / 10,
+             "n_cashflow_act": v / 5, "total_share": 40}
+            for year, v in [(2025, 100), (2026, 110)] for report in ("1", "6")
+        ]
+
+    monkeypatch.setattr("trade_news_analysis.services.research_refresh.TushareClient.query", query)
+    refresh_research_data(session, settings, [security.id], NOW, fake_transport)
+    state = read_company_research(session, security, now=NOW)["fundamentals"]
+    assert state["coverage"]["comparable"] == 4
+    assert not state["period_alignment"]["cross_period"]
+    revenue, _, cash, shares = state["metrics"]
+    assert revenue["half_year"]["latest"]["fiscal_period"] == "累计"
+    assert cash["half_year"]["latest"]["period_start"] == "2026-01-01"
+    assert cash["quarter"]["latest"] is None
+    assert shares["key"] == "shares_outstanding" and shares["instant"]["latest"]["value"] == 40
+
+
+def test_finnhub_freezes_period_units_and_explains_missing_basis(
+    session: Session, settings: Settings,
+) -> None:
+    security = session.scalars(select(Security).where(Security.symbol == "AAPL")).one()
+    settings.finnhub_api_key = SecretStr("fixture")
+    row = {"date": "2026-09-25", "financial_period": "FY2026-H1", "currency": "EUR",
+           "epsEstimate": 1.0, "revenueEstimate": 100}
+    _finnhub(session, security, lambda _: {"earningsCalendar": [row]}, settings, NOW)
+    later = NOW + timedelta(days=10)
+    _finnhub(session, security, lambda _: {"earningsCalendar": [{
+        **row, "epsActual": 1.2, "revenueActual": 110,
+    }]}, settings, later)
+    eps, rev = get_financial_research(session, security.id, later)["surprises"]
+    assert eps["financial_period"] == "FY2026-H1" and eps["difference"] is None
+    assert eps["recorded_expectation"]["unit"] == "EUR/unknown"
+    assert eps["missing_fields"] == ["每股口径"] and "预期存在但缺单位口径" in eps["reason"]
+    assert rev["status"] == "available" and rev["difference"] == 10 and rev["unit"] == "EUR"
+    before = session.scalars(select(ResearchExpectation).where(
+        ResearchExpectation.is_pre_release.is_(True))).all()
+    assert all(record.financial_period == "FY2026-H1" for record in before)
+
+
+def test_finnhub_keeps_distinct_eps_share_bases(session: Session, settings: Settings) -> None:
+    security = session.scalars(select(Security).where(Security.symbol == "AAPL")).one()
+    settings.finnhub_api_key = SecretStr("fixture")
+    row = {"date": "2026-09-25", "year": 2026, "quarter": 3, "epsEstimate": 1,
+           "eps_unit": "EUR/share", "epsEstimateBasis": "basic", "epsActualBasis": "diluted"}
+    _finnhub(session, security, lambda _: {"earningsCalendar": [row]}, settings, NOW)
+    later = NOW + timedelta(days=10)
+    _finnhub(session, security, lambda _: {"earningsCalendar": [{**row, "epsActual": 2}]},
+             settings, later)
+    item, = get_financial_research(session, security.id, later)["surprises"]
+    assert item["recorded_expectation"]["unit"] == "EUR/basic share"
+    assert item["unit"] == "EUR/diluted share"
+    assert item["difference"] is None
 
 
 def test_macro_initial_observation_and_revision_are_distinct(session: Session) -> None:

@@ -1,15 +1,21 @@
 {% from "_workflow.html" import task_controls %}
-{% macro decision(judgment, security_id, signal, pe, compact=false) %}
+{% macro financial_anchors(anchors) %}
+{% if anchors %}{% for key, label in [('affected_line_item', '影响科目'), ('exposure_basis', '基准与分母'), ('applicable_period', '适用期间'), ('falsification_trigger', '证伪条件'), ('missing_key_variable', '待补变量')] if anchors.get(key) %}
+<span class="financial-anchor"><b>{{ label }}</b> · {{ anchors[key] }}</span>{% if not loop.last %} / {% endif %}
+{% endfor %}{% endif %}
+{% endmacro %}
+{% macro decision(judgment, security_id, signal, pe, compact=false, coverage=none) %}
 {% set action = judgment.action %}
 {% set brief = judgment.strategy.execution.brief if judgment.strategy else none %}
 {% if brief %}
 <div class="action-verdict decision-brief {{ judgment.strategy.execution.action_code }}" data-decision-brief>
   <span>{{ judgment.strategy.horizon }} 日 · {{ {"unknown": "持仓待确认", "flat": "未持仓", "long": "已持仓", "short": "空头"}[action.holding_status] }}</span>
   <strong>{{ brief.action }}</strong>
-  {% if brief.research_label %}<p data-research-verdict><b>研究判断：</b>{{ brief.research_label }}。{{ brief.research_summary }}</p>{% endif %}
+  {% if brief.research_label %}<p data-research-verdict><b>研究判断：</b>{% if coverage and coverage.status != 'covered' %}{{ coverage.label }}{% else %}{{ brief.research_label }}。{{ brief.research_summary }}{% endif %}</p>{% endif %}
   {% if brief.execution_summary %}<p data-execution-verdict><b>执行条件：</b>{{ brief.execution_summary }}</p>{% endif %}
   {% if brief.holdings_note %}<p class="muted" data-holdings-note>{{ brief.holdings_note }}</p>{% endif %}
   <p><b>依据：</b>{{ brief.reason }}</p>
+  {% if brief.financial_anchors %}<p>{{ financial_anchors(brief.financial_anchors) }}</p>{% endif %}
   <p><b>下一步：</b>{{ brief.next_step }}
     {% if brief.destination == 'holdings' %}<a href="/watchlist">核对持仓 →</a>
     {% elif brief.destination == 'event' %}<a href="/events/{{ brief.event_id }}">核对原文 →</a>

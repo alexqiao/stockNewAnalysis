@@ -4,11 +4,15 @@
 <section class="page-heading"><p class="eyebrow">WATCHLIST</p><h1>管理自选股</h1><p class="lead">直接输入 A 股、港股或美股的代码/公司名称。选择市场可以避免同名或同代码歧义。</p></section>
 {% include "_holdings.html" %}
 <section class="analysis-panel">
-  <table id="watchlist-table"><thead><tr><th>排序</th><th>市场</th><th>代码或公司名称</th><th>PE 估值</th><th>持仓状态</th><th>启用</th><th></th></tr></thead><tbody>
+  <table id="watchlist-table" data-revision="{{ revision }}"><thead><tr><th>排序</th><th>市场</th><th>代码或公司名称</th><th>最近实质变化</th><th>证据日期</th><th>PE / 估值状态</th><th>持仓状态</th><th>启用</th><th></th></tr></thead><tbody>
   {% for item in items %}<tr>
     <td><div class="order-controls"><button type="button" class="move-up secondary" aria-label="上移">↑</button><button type="button" class="move-down secondary" aria-label="下移">↓</button></div></td>
     <td><select data-field="market"><option value="">自动识别</option>{% for market in ["A", "HK", "US"] %}<option value="{{ market }}" {% if market == item.security.market %}selected{% endif %}>{{ {"A": "A股", "HK": "港股", "US": "美股"}[market] }}</option>{% endfor %}</select></td>
     <td><div class="security-picker"><input type="hidden" data-field="security_id" value="{{ item.security_id }}"><input type="text" data-field="query" value="{{ item.security.symbol }}" placeholder="如 AAPL、00700.HK、贵州茅台" autocomplete="off"><div class="selected-security">{{ item.security.market }} · {{ item.security.symbol }} · {{ item.security.name }}</div><div class="search-results hidden"></div></div>{% if item.security.market in ["US", "HK"] %}<a class="daily-bars-link" href="/securities/{{ item.security_id }}#daily-bars">行情/K线</a>{% endif %}</td>
+    <td><a href="/securities/{{ item.security_id }}#company-research">{{ item.company_research.fundamentals.summary }}</a><br>
+      {% if item.recent_event %}<a href="/events/{{ item.recent_event.event_id }}">近期事件 · {{ item.recent_event.title }}</a>{% else %}<span class="muted">近 7 天报道暂无有效分析（缺覆盖）</span>{% endif %}</td>
+    <td>{% if item.company_research.comparison_evidence_at %}财务披露 {{ item.company_research.comparison_evidence_at[:10] }}{% else %}暂无可比财务证据{% endif %}
+      {% if item.recent_event %}<br>事件报道 {{ item.recent_event.published_at.date() }}{% endif %}</td>
     <td class="pe-summary">{% if item.pe_analysis.status == "ready" and item.pe_analysis.price_low is not none %}<a href="/securities/{{ item.security_id }}#pe-analysis"><strong>{{ item.pe_analysis.valuation_label }} · {{ item.pe_analysis.valuation_year }}</strong><span>{{ item.pe_analysis.year }} 年度情景 {{ "%.2f"|format(item.pe_analysis.price_low) }}–{{ "%.2f"|format(item.pe_analysis.price_high) }}</span>{% if item.pe_analysis.cagr_low is not none and item.pe_analysis.cagr_high is not none %}<span>CAGR {{ "%.1f"|format(item.pe_analysis.cagr_low * 100) }}%–{{ "%.1f"|format(item.pe_analysis.cagr_high * 100) }}%</span>{% else %}<span>CAGR：缺少目标日期</span>{% endif %}</a>{% else %}<a href="/securities/{{ item.security_id }}#pe-analysis">{% if item.pe_analysis.status in ("basis_unknown", "currency_mismatch") %}{{ item.pe_analysis.valuation_label }}{% elif item.pe_analysis.status == "needs_data" %}待补齐估值基础数据{% else %}待填写估值假设{% endif %}</a>{% endif %}</td>
     <td><select data-field="holding_status" aria-label="持仓状态" {% if holdings.active %}disabled{% endif %}>{% for value, label in [("unknown", "未填写"), ("flat", "未持仓"), ("long", "已持仓"), ("short", "空头持仓")] %}<option value="{{ value }}" {% if value == item.holding_status %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></td>
     <td><input type="checkbox" data-field="active" {% if item.active %}checked{% endif %}></td><td><button type="button" class="remove secondary">删除</button></td>
@@ -21,6 +25,7 @@
   <td><div class="order-controls"><button type="button" class="move-up secondary" aria-label="上移">↑</button><button type="button" class="move-down secondary" aria-label="下移">↓</button></div></td>
   <td><select data-field="market"><option value="">自动识别</option><option value="A">A股</option><option value="HK">港股</option><option value="US">美股</option></select></td>
   <td><div class="security-picker"><input type="hidden" data-field="security_id"><input type="text" data-field="query" placeholder="如 AAPL、00700.HK、贵州茅台" autocomplete="off"><div class="selected-security muted">输入后可从匹配结果中选择，也可直接保存精确代码。</div><div class="search-results hidden"></div></div></td>
+  <td>保存后查看经营变化</td><td>—</td>
   <td class="pe-summary muted">保存后可填写估值假设</td>
   <td><select data-field="holding_status" aria-label="持仓状态" {% if holdings.active %}disabled{% endif %}><option value="unknown">未填写</option><option value="flat">未持仓</option><option value="long">已持仓</option></select></td>
   <td><input type="checkbox" data-field="active" checked></td><td><button type="button" class="remove secondary">删除</button></td>
@@ -128,14 +133,16 @@ document.getElementById('save').onclick = async function () {
   document.dispatchEvent(new Event('watchlist-saving'));
   let saved = false;
   try {
-    await window.RunPoller.request('/api/v1/watchlist', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({items: items})});
+    await window.RunPoller.request('/api/v1/watchlist', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({items, expected_revision: Number(table.dataset.revision)})});
     saved = true;
     document.dispatchEvent(new Event('watchlist-saved'));
     message.textContent = '已保存，正在刷新…';
     window.location.reload();
   } catch (error) {
     document.dispatchEvent(new Event('watchlist-save-failed'));
-    message.textContent = '保存失败：' + error.message;
+    if (!window.RunPoller.showRevisionConflict(message, error, revision => { table.dataset.revision = revision; })) {
+      message.textContent = '保存失败：' + error.message;
+    }
   } finally {
     if (!saved) {
       save.disabled = false;
